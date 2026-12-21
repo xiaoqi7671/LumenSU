@@ -15,7 +15,7 @@ import com.sukisu.nova.data.repository.SettingsRepositoryImpl
 import com.sukisu.nova.ui.util.ThemePackageCrypto
 import com.sukisu.nova.ui.util.ThemePackageStorage
 import com.sukisu.nova.ui.util.getFileName
-import com.sukisu.nova.ui.webui.WebUIActivity
+import com.sukisu.nova.ui.webui.veyzmyonnjvActivity
 import androidx.core.net.toUri
 
 private const val SCHEME_KSU = "ksu"
@@ -204,7 +204,7 @@ fun IntentDispatcher(intentChannel: ReceiveChannel<Intent>) {
             }
 
             is PendingAction.OpenWebUI -> {
-                val webIntent = Intent(context, WebUIActivity::class.java)
+                val webIntent = Intent(context, veyzmyonnjvActivity::class.java)
                     .setData(buildInternalWebUiUri(action.moduleId))
                 context.startActivity(webIntent)
             }

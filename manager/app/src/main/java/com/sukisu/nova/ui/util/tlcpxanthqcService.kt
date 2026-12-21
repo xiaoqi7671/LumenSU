@@ -27,7 +27,7 @@ import com.sukisu.nova.data.registry.RegistryDownloadStore
 import com.sukisu.nova.data.registry.RegistryUrls
 import com.sukisu.nova.data.repository.SettingsRepositoryImpl
 import com.sukisu.nova.ksuApp
-import com.sukisu.nova.ui.MainActivity
+import com.sukisu.nova.ui.xnbggwhcyumActivity
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -46,7 +46,7 @@ internal fun resolveDownloadMimeType(fileName: String, providedMimeType: String?
         ?: URLConnection.guessContentTypeFromName(fileName)
         ?: "application/octet-stream"
 
-class DownloadService : Service() {
+class tlcpxanthqcService : Service() {
 
     companion object {
         const val CHANNEL_ID = "download_channel"
@@ -188,7 +188,7 @@ class DownloadService : Service() {
 
                         ensureActive()
                         val destination = DownloadDestination.create(
-                            this@DownloadService,
+                            this@tlcpxanthqcService,
                             fileName,
                             mimeType,
                         )
@@ -231,7 +231,7 @@ class DownloadService : Service() {
                 ensureActive()
                 val verificationFailure = (e as? DownloadVerificationException)?.reason
                 if (verificationFailure != null) {
-                    Log.w("DownloadService", "Rejected download $url: ${e.message}")
+                    Log.w("tlcpxanthqcService", "Rejected download $url: ${e.message}")
                 }
                 DownloadManager.markFailed(id, e.message ?: "Unknown error", verificationFailure)
 
@@ -291,7 +291,7 @@ class DownloadService : Service() {
         try {
             RegistryDownloadStore.cleanup(root, REGISTRY_DOWNLOAD_MAX_AGE_MS)
         } catch (error: SecurityException) {
-            Log.w("DownloadService", "Could not clean up old registry downloads", error)
+            Log.w("tlcpxanthqcService", "Could not clean up old registry downloads", error)
         }
         val call = registryClient().newCall(Request.Builder().url(url).build())
         activeCalls[id] = call
@@ -320,7 +320,7 @@ class DownloadService : Service() {
             }
             contentResolver.delete(uri, null, null)
         }.onFailure {
-            Log.w("DownloadService", "Failed to delete download: $uri", it)
+            Log.w("tlcpxanthqcService", "Failed to delete download: $uri", it)
         }
     }
 
@@ -357,7 +357,7 @@ class DownloadService : Service() {
 
         val primaryPendingIntent = when (completionAction) {
             DownloadCompletionAction.INSTALL_MODULE -> PendingIntent.getActivity(
-                this, id, Intent(this, MainActivity::class.java).apply {
+                this, id, Intent(this, xnbggwhcyumActivity::class.java).apply {
                     action = ACTION_INSTALL_MODULE
                     putExtra(EXTRA_MODULE_URI, uri.toString())
                     putExtra(EXTRA_DOWNLOAD_ID, id)
@@ -375,7 +375,7 @@ class DownloadService : Service() {
         builder.setContentIntent(primaryPendingIntent)
 
         // Add "Cancel" action button
-        val dismissIntent = Intent(this, DownloadService::class.java).apply {
+        val dismissIntent = Intent(this, tlcpxanthqcService::class.java).apply {
             action = ACTION_DISMISS_DOWNLOAD
             putExtra(EXTRA_DOWNLOAD_ID, id)
             putExtra(EXTRA_MODULE_URI, uri.toString())
@@ -415,7 +415,7 @@ class DownloadService : Service() {
         .build()
 
     private fun createCancelPendingIntent(downloadId: Int): PendingIntent {
-        val intent = Intent(this, DownloadService::class.java).apply {
+        val intent = Intent(this, tlcpxanthqcService::class.java).apply {
             action = ACTION_CANCEL
             putExtra(EXTRA_DOWNLOAD_ID, downloadId)
         }

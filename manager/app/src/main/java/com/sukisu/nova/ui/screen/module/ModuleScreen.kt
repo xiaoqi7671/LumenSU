@@ -36,7 +36,7 @@ import com.sukisu.nova.ui.screen.scriptrun.ScriptRunArg
 import com.sukisu.nova.ui.util.download
 import com.sukisu.nova.ui.util.module.Shortcut
 import com.sukisu.nova.ui.viewmodel.ModuleViewModel
-import com.sukisu.nova.ui.webui.WebUIActivity
+import com.sukisu.nova.ui.webui.veyzmyonnjvActivity
 
 @RequiresApi(Build.VERSION_CODES.Q)
 @Composable
@@ -181,7 +181,7 @@ fun ModulePager(
         },
         onOpenWebUi = { module ->
             webUILauncher.launch(
-                Intent(context, WebUIActivity::class.java)
+                Intent(context, veyzmyonnjvActivity::class.java)
                     .setData(
                         Shortcut.buildShortcutUri(module.id, ShortcutType.WebUI)
                     )

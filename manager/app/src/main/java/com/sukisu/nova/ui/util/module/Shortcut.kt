@@ -19,7 +19,7 @@ import com.topjohnwu.superuser.io.SuFileInputStream
 import com.sukisu.nova.R
 import com.sukisu.nova.data.repository.SettingsRepositoryImpl
 import com.sukisu.nova.ui.AppIconShortcutActivity
-import com.sukisu.nova.ui.MainActivity
+import com.sukisu.nova.ui.xnbggwhcyumActivity
 import com.sukisu.nova.ui.screen.module.ShortcutType
 import com.sukisu.nova.ui.util.getRootShell
 import com.sukisu.nova.ui.util.isColorOS
@@ -53,7 +53,7 @@ object Shortcut {
         iconUri: String?
     ) {
         val shortcutId = "module_action_$moduleId"
-        val shortcutIntent = Intent(context, MainActivity::class.java).apply {
+        val shortcutIntent = Intent(context, xnbggwhcyumActivity::class.java).apply {
             action = Intent.ACTION_VIEW
             data = buildShortcutUri(moduleId, ShortcutType.Action)
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -75,7 +75,7 @@ object Shortcut {
         iconUri: String?
     ) {
         val shortcutId = "module_webui_$moduleId"
-        val shortcutIntent = Intent(context, MainActivity::class.java).apply {
+        val shortcutIntent = Intent(context, xnbggwhcyumActivity::class.java).apply {
             action = Intent.ACTION_VIEW
             data = buildShortcutUri(moduleId, ShortcutType.WebUI)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)

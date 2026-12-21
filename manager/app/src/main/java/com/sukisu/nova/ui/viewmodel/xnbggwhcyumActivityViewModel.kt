@@ -22,7 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.parcelize.Parcelize
 
-class MainActivityViewModel(
+class xnbggwhcyumActivityViewModel(
     private val savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
 
@@ -44,7 +44,7 @@ class MainActivityViewModel(
     }
 
     private val _uiState = MutableStateFlow(readUiState())
-    val uiState: StateFlow<MainActivityUiState> = _uiState.asStateFlow()
+    val uiState: StateFlow<xnbggwhcyumActivityUiState> = _uiState.asStateFlow()
     val selectedMainPage: StateFlow<Int> = mainPageState.selectedPage
 
     private val _pageRequest = MutableStateFlow(savedStateHandle.get<MainPageRequest>(PAGE_REQUEST_KEY))
@@ -125,11 +125,11 @@ class MainActivityViewModel(
         }
     }
 
-    private fun readUiState(): MainActivityUiState {
+    private fun readUiState(): xnbggwhcyumActivityUiState {
         val useSystemWallpaper = settingRepo.useSystemWallpaper
         val systemWallpaperPath = ImageStorage.systemWallpaperFile(ksuApp)
             .takeIf { it.isFile }?.absolutePath.orEmpty()
-        return MainActivityUiState(
+        return xnbggwhcyumActivityUiState(
             appSettings = ThemeController.getAppSettings(),
             pageScale = settingRepo.pageScale,
             enableBlur = settingRepo.enableBlur,

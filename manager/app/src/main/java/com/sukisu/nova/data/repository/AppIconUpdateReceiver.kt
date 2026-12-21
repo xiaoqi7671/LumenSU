@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.UserManager
 import android.util.Log
-import com.sukisu.nova.KernelSUApplication
+import com.sukisu.nova.ocmiokrnklhApplication
 import com.sukisu.nova.ui.util.BuiltinAppIcons
 
 /**
@@ -28,7 +28,7 @@ class AppIconUpdateReceiver : BroadcastReceiver() {
         // A deferred update broadcast can arrive while the user is already launching the
         // manager. Moving components under a visible task kills it on some ROMs, so let the
         // background repair in KernelSUApplication do it once the app leaves the screen.
-        if ((context.applicationContext as? KernelSUApplication)?.isAppInForeground == true) return
+        if ((context.applicationContext as? ocmiokrnklhApplication)?.isAppInForeground == true) return
         runCatching {
             val settings = SettingsRepositoryImpl()
             BuiltinAppIcons.applyIfNeeded(

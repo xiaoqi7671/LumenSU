@@ -2,7 +2,7 @@ package com.sukisu.nova.ai.host
 
 import android.content.Context
 import android.content.SharedPreferences
-import com.sukisu.nova.KernelSUApplication
+import com.sukisu.nova.ocmiokrnklhApplication
 import com.sukisu.nova.ai.api.AiAvatarDrawables
 import com.sukisu.nova.ai.api.AiExtensionsService
 import com.sukisu.nova.ai.api.AiFeatureService
@@ -29,7 +29,7 @@ import kotlin.time.Duration.Companion.milliseconds
  * library only sees the interfaces in [AiHost].
  */
 class ManagerAiHost(
-    private val app: KernelSUApplication,
+    private val app: ocmiokrnklhApplication,
 ) : AiHost {
 
     override val context: Context get() = app

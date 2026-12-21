@@ -33,7 +33,7 @@ import kotlinx.coroutines.launch
 import com.sukisu.nova.R
 import com.sukisu.nova.ui.util.DownloadDestination
 import com.sukisu.nova.ui.util.DownloadManager
-import com.sukisu.nova.ui.util.DownloadService
+import com.sukisu.nova.ui.util.tlcpxanthqcService
 import com.sukisu.nova.ui.util.resolveDownloadMimeType
 import com.sukisu.nova.ui.webui.file.KsuIO
 import com.sukisu.nova.ui.webui.pm.KsuPm
@@ -393,7 +393,7 @@ class WebUIDownloadInterface(private val state: WebUIState) {
     private fun ensureNotificationChannel(notificationManager: NotificationManager, context: Context) {
         notificationManager.createNotificationChannel(
             NotificationChannel(
-                DownloadService.CHANNEL_ID,
+                tlcpxanthqcService.CHANNEL_ID,
                 context.getString(R.string.download_channel_name),
                 NotificationManager.IMPORTANCE_LOW,
             )
@@ -404,7 +404,7 @@ class WebUIDownloadInterface(private val state: WebUIState) {
         context: Context,
         fileName: String,
         progress: Int,
-    ) = NotificationCompat.Builder(context, DownloadService.CHANNEL_ID)
+    ) = NotificationCompat.Builder(context, tlcpxanthqcService.CHANNEL_ID)
         .setContentTitle(context.getString(R.string.download_progress_title, fileName))
         .setContentText("$progress%")
         .setSmallIcon(android.R.drawable.stat_sys_download)
@@ -435,7 +435,7 @@ class WebUIDownloadInterface(private val state: WebUIState) {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        return NotificationCompat.Builder(context, DownloadService.CHANNEL_ID)
+        return NotificationCompat.Builder(context, tlcpxanthqcService.CHANNEL_ID)
             .setContentTitle(context.getString(R.string.download_complete_title))
             .setContentText(context.getString(R.string.download_complete_content, fileName))
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
@@ -448,7 +448,7 @@ class WebUIDownloadInterface(private val state: WebUIState) {
     private fun buildFailureNotification(
         context: Context,
         fileName: String,
-    ) = NotificationCompat.Builder(context, DownloadService.CHANNEL_ID)
+    ) = NotificationCompat.Builder(context, tlcpxanthqcService.CHANNEL_ID)
         .setContentTitle(context.getString(R.string.download_failed_title))
         .setContentText(context.getString(R.string.download_failed_content, fileName))
         .setSmallIcon(android.R.drawable.stat_notify_error)

@@ -26,12 +26,16 @@ import com.sukisu.nova.ui.util.execKsud
 import com.sukisu.nova.ui.util.getFeaturePersistValue
 import com.sukisu.nova.ui.util.getFeatureValue
 import com.sukisu.nova.ui.util.getFeatureStatus
+import com.sukisu.nova.ui.util.getRootShell
 import com.sukisu.nova.ui.util.LocaleHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.security.SecureRandom
 import kotlinx.serialization.json.Json
 
 private const val SETTINGS_PREFS = "settings"
 private const val KEY_USE_SOFT_REBOOT = "soft_reboot"
+private const val KEY_USE_SOFT_REBOOT_PID_RESET = "soft_reboot_pid_reset"
 private const val KEY_AUTO_DELETE_MODULE_ZIP = "auto_delete_module_zip"
 private const val KEY_AUTO_DELETE_UPDATE_APK = "auto_delete_update_apk"
 private const val KEY_UPDATE_SOURCES = "update_sources"
@@ -70,6 +74,10 @@ internal const val KEY_CUSTOM_APPEARANCE = "custom_appearance_json"
 fun isSoftRebootPreferred(): Boolean =
     Natives.isLateLoadMode || ksuApp.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
         .getBoolean(KEY_USE_SOFT_REBOOT, false)
+
+fun isSoftRebootPidResetPreferred(): Boolean =
+    Natives.isLateLoadMode || ksuApp.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
+        .getBoolean(KEY_USE_SOFT_REBOOT_PID_RESET, true)
 
 
 fun isAutoDeleteModuleZipEnabled(): Boolean =
@@ -656,6 +664,18 @@ class SettingsRepositoryImpl : SettingsRepository {
     override var useSoftReboot: Boolean
         get() = prefs.getBoolean(KEY_USE_SOFT_REBOOT, false)
         set(value) = prefs.edit { putBoolean(KEY_USE_SOFT_REBOOT, value) }
+
+    override var useSoftRebootPidReset: Boolean
+        get() = prefs.getBoolean(KEY_USE_SOFT_REBOOT_PID_RESET, true)
+        set(value) = prefs.edit { putBoolean(KEY_USE_SOFT_REBOOT_PID_RESET, value) }
+
+    override suspend fun isSoftRebootPidResetSupported(): Boolean = withContext(Dispatchers.IO) {
+        // Reading and writing the same value proves both existence and write permission
+        // (including SELinux), without moving the live PID cursor.
+        val cmd = "v=\$(cat /proc/sys/kernel/ns_last_pid 2>/dev/null) && " +
+            "[ -n \"\$v\" ] && printf '%s' \"\$v\" > /proc/sys/kernel/ns_last_pid 2>/dev/null"
+        ShellUtils.fastCmdResult(getRootShell(), cmd)
+    }
 
     override val intentToken: String
         get() {

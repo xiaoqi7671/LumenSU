@@ -360,6 +360,9 @@
     <string name="settings_auto_jailbreak_summary">开机检测到 Permissive SELinux 时自动使用 Magica 提权。需要授予本应用自启动权限！</string>
     <string name="settings_soft_reboot">使用软重启代替重启</string>
     <string name="settings_soft_reboot_summary">安装、更新或开关模块时使用软重启代替完整重启</string>
+    <string name="settings_soft_reboot_reset_pid">软重启前重置 PID 计数</string>
+    <string name="settings_soft_reboot_reset_pid_summary">重启服务前写入 ns_last_pid，让 zygote / system_server 使用低位 PID，隐藏软重启痕迹</string>
+    <string name="settings_soft_reboot_reset_pid_unsupported">内核不支持 ns_last_pid</string>
     <string name="allow_shell">总是给 shell 授予 Root 权限</string>
     <string name="allow_shell_summary">总是允许 adb shell 调用 SU 命令，非必要请勿开启！</string>
     <string name="enable_adb">启动时强制启用 ADB 调试</string>
@@ -1955,8 +1958,8 @@
     <string name="builtin_zygisk_opt_anonymous_memory_summary">将 /proc/self/maps 中的模块映射转为匿名映射。若系统界面无法启动或监视器显示 NO，请先关闭此项。</string>
     <string name="builtin_zygisk_opt_custom_linker">自定义链接器</string>
     <string name="builtin_zygisk_opt_custom_linker_summary">使用内置 ELF 加载器加载模块，使其不进入系统链接器的 solist。模块无法这样加载时会回退到系统链接器。</string>
-    <string name="builtin_zygisk_opt_detach_init">开机后脱离 init</string>
-    <string name="builtin_zygisk_opt_detach_init_summary">注入完成后释放 PID 1 的 ptrace，以规避 init 追踪检测。切换后立即生效。</string>
+    <string name="builtin_zygisk_opt_init_agent">启用 init 生命周期桥接</string>
+    <string name="builtin_zygisk_opt_init_agent_summary">向 PID 1 注入常驻桥接来监听 init 的 exec/wait，使 PID 1 保持未被 ptrace 跟踪。默认开启；关闭后下次开机回退到 ptrace。</string>
     <string name="builtin_zygisk_opt_yukiplt">使用 YukiPLT 进行 PLT Hook</string>
     <string name="builtin_zygisk_opt_yukiplt_summary">开启时使用 YukiPLT（默认），关闭时使用 LSPLT。</string>
     <string name="builtin_zygisk_recommend_title">推荐使用模块版 NyaZygisk</string>

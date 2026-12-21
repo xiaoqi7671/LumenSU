@@ -93,6 +93,8 @@ data class SettingsUiState(
 
     // Soft Reboot
     val useSoftReboot: Boolean = false,
+    val useSoftRebootPidReset: Boolean = true,
+    val softRebootPidResetSupported: Boolean = false,
 
     val customBackgroundUri: String = "",
     val customBackgroundUpdatedAt: Long = 0L,
@@ -280,6 +282,7 @@ data class SettingsScreenActions(
     val onSetBuiltinZygisk: (Boolean) -> Unit,
     val onDismissBuiltinZygiskFailure: () -> Unit,
     val onSetUseSoftReboot: (Boolean) -> Unit,
+    val onSetUseSoftRebootPidReset: (Boolean) -> Unit,
     val onOpenAbout: () -> Unit,
     val onOpenTools: () -> Unit,
     val onOpenSusfsConfig: () -> Unit,

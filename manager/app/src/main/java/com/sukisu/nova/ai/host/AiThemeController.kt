@@ -12,7 +12,7 @@ import androidx.core.graphics.toColorInt
 import com.sukisu.nova.ui.theme.PaletteStyle
 import com.materialkolor.dynamiccolor.ColorSpec
 import com.sukisu.nova.BuildConfig
-import com.sukisu.nova.KernelSUApplication
+import com.sukisu.nova.ocmiokrnklhApplication
 import com.sukisu.nova.data.repository.SettingsRepository
 import com.sukisu.nova.data.repository.SettingsRepositoryImpl
 import com.sukisu.nova.ksuApp
@@ -213,7 +213,7 @@ object AiThemeController : AiThemeService {
                 }
                 val enabled = text.toBooleanValue()
                 repo.enablePredictiveBack = enabled
-                KernelSUApplication.setEnableOnBackInvokedCallback(ksuApp.applicationInfo, enabled)
+                ocmiokrnklhApplication.setEnableOnBackInvokedCallback(ksuApp.applicationInfo, enabled)
             }
 
             "swipe_dismiss" -> repo.enableSwipeDismiss = text.toBooleanValue()

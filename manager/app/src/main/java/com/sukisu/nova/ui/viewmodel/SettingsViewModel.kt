@@ -235,6 +235,8 @@ class SettingsViewModel(
             val autoJailbreak = repo.autoJailbreak
             val builtinZygisk = repo.builtinZygisk
             val useSoftReboot = repo.useSoftReboot
+            val useSoftRebootPidReset = repo.useSoftRebootPidReset
+            val softRebootPidResetSupported = repo.isSoftRebootPidResetSupported()
             val isLateLoadMode = Natives.isLateLoadMode
             val systemWallpaperPath = ImageStorage.systemWallpaperFile(ksuApp)
                 .takeIf { it.isFile }?.absolutePath.orEmpty()
@@ -334,6 +336,8 @@ homePillScale = HomeStatusStyle.coercePillScale(repo.homePillScale),
                     autoJailbreak = autoJailbreak,
                     builtinZygisk = builtinZygisk,
                     useSoftReboot = useSoftReboot,
+                    useSoftRebootPidReset = useSoftRebootPidReset,
+                    softRebootPidResetSupported = softRebootPidResetSupported,
                     isLateLoadMode = isLateLoadMode,
                     customBackgroundUri = repo.customBackgroundUri,
                     customBackgroundUpdatedAt = repo.customBackgroundUpdatedAt,
@@ -3637,6 +3641,12 @@ homePillScale = repo.homePillScale,
         _uiState.update { it.copy(useSoftReboot = enabled) }
     }
 
+    fun setUseSoftRebootPidReset(enabled: Boolean) {
+        if (!_uiState.value.softRebootPidResetSupported) return
+        repo.useSoftRebootPidReset = enabled
+        _uiState.update { it.copy(useSoftRebootPidReset = enabled) }
+    }
+
     fun setSulogEnabled(enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             if (repo.setSulogEnabled(enabled)) {
@@ -3686,13 +3696,13 @@ homePillScale = repo.homePillScale,
     }
 
     private fun publishPendingSeed(keyColor: Int) {
-        ksuApp.getSharedPreferences(MainActivityViewModel.SETTINGS_PREFS, Context.MODE_PRIVATE)
-            .edit { putInt(MainActivityViewModel.KEY_COLOR_PENDING, keyColor) }
+        ksuApp.getSharedPreferences(xnbggwhcyumActivityViewModel.SETTINGS_PREFS, Context.MODE_PRIVATE)
+            .edit { putInt(xnbggwhcyumActivityViewModel.KEY_COLOR_PENDING, keyColor) }
     }
 
     private fun clearPendingSeed() {
-        ksuApp.getSharedPreferences(MainActivityViewModel.SETTINGS_PREFS, Context.MODE_PRIVATE)
-            .edit { remove(MainActivityViewModel.KEY_COLOR_PENDING) }
+        ksuApp.getSharedPreferences(xnbggwhcyumActivityViewModel.SETTINGS_PREFS, Context.MODE_PRIVATE)
+            .edit { remove(xnbggwhcyumActivityViewModel.KEY_COLOR_PENDING) }
     }
 
     private fun SettingsRepository.derivesKeyColorFromBackground(): Boolean =

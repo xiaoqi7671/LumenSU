@@ -445,6 +445,22 @@ fun SettingPagerMaterial(
                         {
                             SegmentedSwitchItem(
                                 icon = Icons.Filled.RestartAlt,
+                                title = customText(CustomTextKey.SETTING_SOFT_REBOOT_PID_RESET),
+                                summary = stringResource(
+                                    id = if (uiState.softRebootPidResetSupported)
+                                        R.string.settings_soft_reboot_reset_pid_summary
+                                    else
+                                        R.string.settings_soft_reboot_reset_pid_unsupported
+                                ),
+                                enabled = uiState.softRebootPidResetSupported && !uiState.isLateLoadMode,
+                                checked = uiState.softRebootPidResetSupported &&
+                                    (uiState.isLateLoadMode || uiState.useSoftRebootPidReset),
+                                onCheckedChange = actions.onSetUseSoftRebootPidReset
+                            )
+                        },
+                        {
+                            SegmentedSwitchItem(
+                                icon = Icons.Filled.RestartAlt,
                                 title = customText(CustomTextKey.SETTING_SOFT_REBOOT),
                                 summary = stringResource(id = R.string.settings_soft_reboot_summary),
                                 enabled = !uiState.isLateLoadMode,

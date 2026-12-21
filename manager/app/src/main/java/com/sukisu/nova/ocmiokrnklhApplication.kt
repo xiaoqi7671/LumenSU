@@ -40,12 +40,12 @@ import java.io.File
 import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
 
-lateinit var ksuApp: KernelSUApplication
+lateinit var ksuApp: ocmiokrnklhApplication
 
-class KernelSUApplication : Application(), ViewModelStoreOwner, coil.ImageLoaderFactory {
+class ocmiokrnklhApplication : Application(), ViewModelStoreOwner, coil.ImageLoaderFactory {
 
     companion object {
-        private const val TAG = "KernelSUApplication"
+        private const val TAG = "ocmiokrnklhApplication"
         private const val LAUNCHER_RESTORE_DELAY_MS = 1_500L
 
         @SuppressLint("PrivateApi")
@@ -56,7 +56,7 @@ class KernelSUApplication : Application(), ViewModelStoreOwner, coil.ImageLoader
                 method.isAccessible = true
                 method.invoke(appInfo, enable)
             } catch (error: ReflectiveOperationException) {
-                Log.w("KernelSUApplication", "Could not configure predictive back", error)
+                Log.w("ocmiokrnklhApplication", "Could not configure predictive back", error)
             }
         }
     }
@@ -140,7 +140,7 @@ class KernelSUApplication : Application(), ViewModelStoreOwner, coil.ImageLoader
                     runCatching {
                         val settings = SettingsRepositoryImpl()
                         BuiltinAppIcons.applyIfNeeded(
-                            context = this@KernelSUApplication,
+                            context = this@ocmiokrnklhApplication,
                             icon = BuiltinAppIcons.find(settings.appIconId),
                             dynamicColor = settings.appIconDynamicColor,
                         )

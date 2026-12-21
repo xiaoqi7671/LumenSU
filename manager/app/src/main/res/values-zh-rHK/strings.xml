@@ -282,6 +282,9 @@
     <string name="settings_auto_jailbreak_summary">開機時若偵測到寬容模式 SELinux，將自動使用 Magica 提升權限（需授予本程式背景啟動權限）</string>
     <string name="settings_soft_reboot">以軟重啟替代重新啟動</string>
     <string name="settings_soft_reboot_summary">安裝、更新或開關模組時以軟重啟替代完整重新啟動</string>
+    <string name="settings_soft_reboot_reset_pid">軟重啟前重設 PID 計數</string>
+    <string name="settings_soft_reboot_reset_pid_summary">重啟服務前寫入 ns_last_pid，讓 zygote / system_server 使用低位 PID，隱藏軟重啟痕跡</string>
+    <string name="settings_soft_reboot_reset_pid_unsupported">核心不支援 ns_last_pid</string>
     <string name="allow_shell">保持向 Shell 授予 Root 權限</string>
     <string name="allow_shell_summary">保持允許 adb shell 調用 su，非必要請勿啟用</string>
     <string name="enable_adb">開機時強制開啟 ADB 調試</string>

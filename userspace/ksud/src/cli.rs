@@ -95,7 +95,11 @@ enum Commands {
     },
 
     /// Emulate system reboot
-    SoftReboot,
+    SoftReboot {
+        /// Do not reset the PID counter before starting services
+        #[arg(long)]
+        no_pid_reset: bool,
+    },
 
     /// Load a kernel module with kallsyms access
     Insmod {
@@ -1194,7 +1198,7 @@ pub fn run() -> Result<()> {
             Ok(())
         }
 
-        Commands::SoftReboot => crate::soft_reboot::soft_reboot(),
+        Commands::SoftReboot { no_pid_reset } => crate::soft_reboot::soft_reboot(no_pid_reset),
 
         Commands::Insmod { module, params } => debug::insmod(&module, &params),
 

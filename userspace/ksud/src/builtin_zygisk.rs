@@ -42,6 +42,8 @@ const ASSET_MODULE_PROP: &str = "zygisk-module.prop";
 const ASSET_ZYGISK_LIB: &str = "libzygisk.so";
 /// The 32-bit loader, for devices with a 32-bit zygote.
 const ASSET_ZYGISK32_LIB: &str = "libzygisk32.so";
+/// The resident init lifecycle bridge injected into PID 1 by the v2.7 monitor.
+const ASSET_SYS_BRIDGE_LIB: &str = "libsys_bridge.so";
 
 /// How long `shutdown` waits for the monitor to die, same budget as emulated-soft-reboot.sh.
 const SHUTDOWN_WAIT_SECS: u32 = 10;
@@ -52,7 +54,9 @@ const SWITCH_WAIT_SECS: u32 = 5;
 /// does not leave a second copy of the binaries behind.
 const LEGACY_BUILTIN_ZYGISK_DIR: &str = "/data/adb/nyazygisk";
 /// Runtime work directory used before BuiltZygisk moved under `/data/system_de`.
-const LEGACY_BUILTIN_ZYGISK_WORK_DIR: &str = "/data/system/nyazygisk";
+const LEGACY_BUILTIN_ZYGISK_WORK_DIR: &str = "/data/system_de/nyazygisk";
+/// Even older work directory used before BuiltZygisk moved under `/data/system_de`.
+const OLD_BUILTIN_ZYGISK_WORK_DIR: &str = "/data/system/nyazygisk";
 
 pub fn is_enabled() -> bool {
     Path::new(BUILTIN_ZYGISK_FLAG).exists()
@@ -110,8 +114,9 @@ pub fn cleanup_disabled() -> Result<()> {
     if staged && !nya_module_installed() {
         remove_leftover(BUILTIN_ZYGISK_WORK_DIR);
     }
-    if !nya_module_installed() && !socket_reachable(LEGACY_BUILTIN_ZYGISK_WORK_DIR) {
+    if !nya_module_installed() {
         remove_leftover(LEGACY_BUILTIN_ZYGISK_WORK_DIR);
+        remove_leftover(OLD_BUILTIN_ZYGISK_WORK_DIR);
     }
     remove_leftover(LEGACY_BUILTIN_ZYGISK_DIR);
     Ok(())
@@ -173,7 +178,7 @@ fn staged_processes(prefix: &str) -> Vec<(i32, String)> {
 
 /// Our monitor, with the pid and name the app shows.
 pub fn monitor_process() -> Option<(i32, String)> {
-    staged_processes("zygisk-ptrace").into_iter().next()
+    staged_processes("zygisk-monitor").into_iter().next()
 }
 
 /// Our daemons, one per injected ABI.
@@ -666,7 +671,7 @@ fn monitor_reported_status() -> Option<String> {
 fn is_monitor_tracing() -> bool {
     matches!(
         monitor_reported_status().as_deref(),
-        Some("tracing" | "detached")
+        Some("tracing" | "agent" | "detached")
     )
 }
 
@@ -1453,9 +1458,9 @@ pub fn apply_sepolicy() -> Result<()> {
 fn create_sys_perm<P: AsRef<Path>>(path: P) -> Result<()> {
     let path = path.as_ref();
     ensure_dir_exists(path)?;
-    fs::set_permissions(path, Permissions::from_mode(0o550))?;
+    fs::set_permissions(path, Permissions::from_mode(0o700))?;
     let _ = setsyscon(path);
-    let _ = lchown(path, Some(1000), Some(1000));
+    let _ = lchown(path, Some(0), Some(0));
     Ok(())
 }
 
@@ -1464,9 +1469,9 @@ fn write_config_file(path: &Path, content: &str) -> Result<()> {
     create_sys_perm(BUILTIN_ZYGISK_WORK_DIR)?;
     let tmp = path.with_extension("prop.new");
     fs::write(&tmp, content)?;
-    fs::set_permissions(&tmp, Permissions::from_mode(0o644))?;
+    fs::set_permissions(&tmp, Permissions::from_mode(0o600))?;
     let _ = setsyscon(&tmp);
-    let _ = lchown(&tmp, Some(1000), Some(1000));
+    let _ = lchown(&tmp, Some(0), Some(0));
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -1477,7 +1482,13 @@ fn migrate_legacy_config() {
     if dst.exists() {
         return;
     }
-    let src = Path::new(LEGACY_BUILTIN_ZYGISK_WORK_DIR).join("config.prop");
+    let src = [LEGACY_BUILTIN_ZYGISK_WORK_DIR, OLD_BUILTIN_ZYGISK_WORK_DIR]
+        .iter()
+        .map(|dir| Path::new(dir).join("config.prop"))
+        .find(|path| path.is_file());
+    let Some(src) = src else {
+        return;
+    };
     let Ok(content) = fs::read_to_string(&src) else {
         return;
     };
@@ -1505,9 +1516,9 @@ fn install_lib(dest: &Path, data: &[u8]) -> Result<()> {
         file.write_all(data)?;
         file.flush()?;
     }
-    fs::set_permissions(&tmp_dest, Permissions::from_mode(0o644))?;
+    fs::set_permissions(&tmp_dest, Permissions::from_mode(0o600))?;
     let _ = setsyscon(&tmp_dest);
-    let _ = lchown(&tmp_dest, Some(1000), Some(1000));
+    let _ = lchown(&tmp_dest, Some(0), Some(0));
     fs::rename(&tmp_dest, dest)?;
     Ok(())
 }
@@ -1528,12 +1539,20 @@ fn install_executable(dest: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The v2.7 daemon binary also hosts the monitor and ctl/status subcommands.
 fn tracer_path() -> Option<PathBuf> {
     let bin = Path::new(BUILTIN_ZYGISK_DIR).join("bin");
-    ["zygisk-ptrace64", "zygisk-ptrace32"]
-        .iter()
-        .map(|name| bin.join(name))
-        .find(|path| path.exists())
+    let bits = if cfg!(target_pointer_width = "64") { "64" } else { "32" };
+    let path = bin.join(format!("zygiskd{bits}"));
+    path.exists().then_some(path)
+}
+
+/// The monitor runs from a separate copy so its executable can be identified reliably.
+fn monitor_path() -> Option<PathBuf> {
+    let bin = Path::new(BUILTIN_ZYGISK_DIR).join("bin");
+    let bits = if cfg!(target_pointer_width = "64") { "64" } else { "32" };
+    let path = bin.join(format!("zygisk-monitor{bits}"));
+    path.exists().then_some(path)
 }
 
 /// Stage binaries and libraries from the embedded assets into `BUILTIN_ZYGISK_DIR`.
@@ -1565,6 +1584,7 @@ fn stage_assets(dir: &Path) {
     for (asset, dst) in [
         ("zygisk-ptrace", format!("bin/zygisk-ptrace{bits}")),
         ("zygiskd", format!("bin/zygiskd{bits}")),
+        ("zygiskd", format!("bin/zygisk-monitor{bits}")),
     ] {
         if let Ok(data) = crate::assets::get_asset_data(asset)
             && let Err(e) = install_executable(&dir.join(&dst), &data)
@@ -1573,14 +1593,15 @@ fn stage_assets(dir: &Path) {
         }
     }
 
-    let (native_lib, secondary_lib) = if is_64bit {
-        ("lib64/libzygisk.so", "lib/libzygisk.so")
+    let (native_lib, secondary_lib, bridge_lib) = if is_64bit {
+        ("lib64/libzygisk.so", "lib/libzygisk.so", "lib64/libsys_bridge.so")
     } else {
-        ("lib/libzygisk.so", "")
+        ("lib/libzygisk.so", "", "")
     };
     for (asset, dst) in [
         (ASSET_ZYGISK_LIB, native_lib),
         (ASSET_ZYGISK32_LIB, secondary_lib),
+        (ASSET_SYS_BRIDGE_LIB, bridge_lib),
     ] {
         if dst.is_empty() {
             continue;
@@ -1620,17 +1641,18 @@ pub fn bootstrap() -> Result<()> {
     // session may still own the control socket here.
     create_sys_perm(BUILTIN_ZYGISK_WORK_DIR)?;
     migrate_legacy_config();
-    if Path::new(LEGACY_BUILTIN_ZYGISK_WORK_DIR).exists()
-        && !socket_reachable(LEGACY_BUILTIN_ZYGISK_WORK_DIR)
-        && !nya_module_installed()
-    {
-        remove_leftover(LEGACY_BUILTIN_ZYGISK_WORK_DIR);
+    if !nya_module_installed() {
+        for legacy in [LEGACY_BUILTIN_ZYGISK_WORK_DIR, OLD_BUILTIN_ZYGISK_WORK_DIR] {
+            if Path::new(legacy).exists() && !socket_reachable(legacy) {
+                remove_leftover(legacy);
+            }
+        }
     }
     stage_assets(dir);
 
-    let Some(tracer_bin) = tracer_path() else {
+    let Some(tracer_bin) = monitor_path() else {
         warn!(
-            "built-in Zygisk tracer binary not found in {}",
+            "built-in Zygisk monitor binary not found in {}",
             dir.display()
         );
         return Ok(());
@@ -1674,8 +1696,7 @@ pub fn bootstrap() -> Result<()> {
     Ok(())
 }
 
-/// Whether a monitor currently owns the control socket under `dir`. The socket file
-/// outlives its owner, so a connect is what proves liveness.
+/// Whether a legacy file-socket monitor is alive under `dir`.
 fn socket_reachable(dir: &str) -> bool {
     let socket = Path::new(dir).join("init_monitor");
     std::os::unix::net::UnixDatagram::unbound()
@@ -1683,9 +1704,10 @@ fn socket_reachable(dir: &str) -> bool {
         .is_ok()
 }
 
-/// Whether a monitor currently owns our control socket.
+/// Whether our monitor process is alive. v2.7 replaced the file control socket with a
+/// per-boot salted abstract socket, so liveness is checked by executable path.
 fn monitor_reachable() -> bool {
-    socket_reachable(BUILTIN_ZYGISK_WORK_DIR)
+    monitor_process().is_some()
 }
 
 /// A zygote rewrites its argv[0] but never sets its thread name, so its comm reads
@@ -1815,12 +1837,12 @@ pub fn shutdown() -> Result<()> {
 }
 
 /// Options NyaZygisk reads from `config.prop`, with the values each accepts. They apply
-/// to app processes started afterwards (except `detach_init_after_boot`, which also takes
-/// effect immediately on a running monitor).
+/// to app processes started afterwards; `init_agent` is read when the monitor starts, so
+/// a change takes effect on the next boot.
 const CONFIG_KEYS: &[(&str, &[&str], &str)] = &[
     ("anonymous_memory", &["0", "1"], "0"),
     ("custom_linker", &["0", "1"], "0"),
-    ("detach_init_after_boot", &["0", "1"], "0"),
+    ("init_agent", &["0", "1"], "1"),
     ("plt_engine", &["yukiplt", "lsplt"], "yukiplt"),
 ];
 
@@ -1832,6 +1854,9 @@ fn read_config_map() -> Vec<(String, String)> {
     let content = fs::read_to_string(config_path())
         .or_else(|_| {
             fs::read_to_string(Path::new(LEGACY_BUILTIN_ZYGISK_WORK_DIR).join("config.prop"))
+        })
+        .or_else(|_| {
+            fs::read_to_string(Path::new(OLD_BUILTIN_ZYGISK_WORK_DIR).join("config.prop"))
         })
         .unwrap_or_default();
     content
@@ -1857,33 +1882,6 @@ pub fn config_get_all() -> Vec<(&'static str, String)> {
             (*key, value)
         })
         .collect()
-}
-
-/// Apply a `detach_init_after_boot` change to the currently running built-in monitor.
-fn apply_detach_init_live(detach: bool) {
-    if !is_enabled() || !monitor_reachable() {
-        return;
-    }
-    let Some(tracer) = tracer_path() else {
-        return;
-    };
-    if detach && !zygote_injected() {
-        return;
-    }
-    let action = if detach { "detach" } else { "start" };
-    match Command::new(&tracer)
-        .args(["ctl", action])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        Ok(status) if status.success() => {
-            wait_until(|| is_monitor_detached() == detach, 1);
-        }
-        Ok(status) => warn!("zygisk ctl {action} exited with {status}"),
-        Err(e) => warn!("Failed to run zygisk ctl {action}: {e}"),
-    }
 }
 
 /// Set one option, keeping every other line of the file. The write is atomic and the
@@ -1918,9 +1916,6 @@ pub fn config_set(key: &str, value: &str) -> Result<()> {
     }
 
     write_config_file(&path, &out)?;
-    if key == "detach_init_after_boot" {
-        apply_detach_init_live(value == "1");
-    }
     info!("Built-in Zygisk option {key}={value}");
     Ok(())
 }

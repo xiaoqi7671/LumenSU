@@ -39,7 +39,7 @@
     </queries>
 
     <application
-        android:name=".KernelSUApplication"
+        android:name=".ocmiokrnklhApplication"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:directBootAware="true"
@@ -50,10 +50,10 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
         android:theme="@style/Theme.KernelSU"
-        android:zygotePreloadName="com.sukisu.nova.magica.AppZygotePreload"
+        android:zygotePreloadName="com.sukisu.nova.magica.xblvmqrmabmPreload"
         tools:targetApi="R">
         <activity
-            android:name=".ui.MainActivity"
+            android:name=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="true"
             android:theme="@style/Theme.KernelSU.Starting"
@@ -155,8 +155,8 @@
             </intent-filter>
         </activity>
         <activity-alias
-            android:name=".ui.MainActivityAliasDefault"
-            android:targetActivity=".ui.MainActivity"
+            android:name=".ui.xnbggwhcyumActivityAliasDefault"
+            android:targetActivity=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher">
@@ -167,8 +167,8 @@
         </activity-alias>
         <!-- 切换图标 -->
         <activity-alias
-            android:name=".ui.MainActivityAlias"
-            android:targetActivity=".ui.MainActivity"
+            android:name=".ui.xnbggwhcyumActivityAlias"
+            android:targetActivity=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_alt"
@@ -181,8 +181,8 @@
 
         <!-- 切换图标：SukiSU 标志 -->
         <activity-alias
-            android:name=".ui.MainActivityAliasLogo"
-            android:targetActivity=".ui.MainActivity"
+            android:name=".ui.xnbggwhcyumActivityAliasLogo"
+            android:targetActivity=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_logo"
@@ -195,8 +195,8 @@
 
         <!-- 切换图标：SukiSU 线稿 -->
         <activity-alias
-            android:name=".ui.MainActivityAliasZako"
-            android:targetActivity=".ui.MainActivity"
+            android:name=".ui.xnbggwhcyumActivityAliasZako"
+            android:targetActivity=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_zako"
@@ -208,8 +208,8 @@
         </activity-alias>
 
         <activity-alias
-            android:name=".ui.MainActivityAliasDefaultStatic"
-            android:targetActivity=".ui.MainActivity"
+            android:name=".ui.xnbggwhcyumActivityAliasDefaultStatic"
+            android:targetActivity=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="true"
             android:icon="@mipmap/ic_launcher_static">
@@ -220,8 +220,8 @@
         </activity-alias>
 
         <activity-alias
-            android:name=".ui.MainActivityAliasStatic"
-            android:targetActivity=".ui.MainActivity"
+            android:name=".ui.xnbggwhcyumActivityAliasStatic"
+            android:targetActivity=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_alt_static">
@@ -232,8 +232,8 @@
         </activity-alias>
 
         <activity-alias
-            android:name=".ui.MainActivityAliasLogoStatic"
-            android:targetActivity=".ui.MainActivity"
+            android:name=".ui.xnbggwhcyumActivityAliasLogoStatic"
+            android:targetActivity=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_logo_static">
@@ -244,8 +244,8 @@
         </activity-alias>
 
         <activity-alias
-            android:name=".ui.MainActivityAliasZakoStatic"
-            android:targetActivity=".ui.MainActivity"
+            android:name=".ui.xnbggwhcyumActivityAliasZakoStatic"
+            android:targetActivity=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="false"
             android:icon="@mipmap/ic_launcher_zako_static">
@@ -263,7 +263,7 @@
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <activity
-            android:name=".ui.webui.WebUIActivity"
+            android:name=".ui.webui.veyzmyonnjvActivity"
             android:autoRemoveFromRecents="true"
             android:configChanges="density|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|locale|layoutDirection|fontScale|keyboard|keyboardHidden"
             android:documentLaunchMode="intoExisting"
@@ -282,7 +282,7 @@
         </provider>
 
         <service
-            android:name=".magica.MagicaService"
+            android:name=".magica.tbndrhohdgvService"
             android:directBootAware="true"
             android:exported="false"
             android:isolatedProcess="true"
@@ -290,7 +290,7 @@
             tools:targetApi="S" />
 
         <service
-            android:name=".ui.util.DownloadService"
+            android:name=".ui.util.tlcpxanthqcService"
             android:exported="false"
             android:foregroundServiceType="dataSync"
             tools:targetApi="UPSIDE_DOWN_CAKE" />

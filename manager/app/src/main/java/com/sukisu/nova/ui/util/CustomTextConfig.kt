@@ -118,6 +118,7 @@ enum class CustomTextKey(
     SETTING_ADB_ROOT("settings.adb_root", R.string.settings_adb_root, R.string.settings_adb_root, CustomTextGroup.SETTINGS),
     SETTING_SHELL_SU("settings.shell_su", R.string.settings_shell_su_adb_only, R.string.settings_shell_su_adb_only, CustomTextGroup.SETTINGS),
     SETTING_SOFT_REBOOT("settings.soft_reboot", R.string.settings_soft_reboot, R.string.settings_soft_reboot, CustomTextGroup.SETTINGS),
+    SETTING_SOFT_REBOOT_PID_RESET("settings.soft_reboot_pid_reset", R.string.settings_soft_reboot_reset_pid, R.string.settings_soft_reboot_reset_pid, CustomTextGroup.SETTINGS),
     SETTING_UMOUNT_MODULES_DEFAULT("settings.umount_modules_default", R.string.settings_umount_modules_default, R.string.settings_umount_modules_default, CustomTextGroup.SETTINGS),
     SETTING_AUTO_DELETE_MODULE_ZIP("settings.auto_delete_module_zip", R.string.settings_auto_delete_module_zip, R.string.settings_auto_delete_module_zip, CustomTextGroup.SETTINGS),
     SETTING_AUTO_DELETE_UPDATE_APK("settings.auto_delete_update_apk", R.string.settings_auto_delete_update_apk, R.string.settings_auto_delete_update_apk, CustomTextGroup.SETTINGS),

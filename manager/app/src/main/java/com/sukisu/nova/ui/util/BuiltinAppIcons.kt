@@ -8,7 +8,7 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Immutable
 import com.sukisu.nova.R
-import com.sukisu.nova.ui.MainActivity
+import com.sukisu.nova.ui.xnbggwhcyumActivity
 
 @Immutable
 data class BuiltinAppIcon(
@@ -28,7 +28,7 @@ object BuiltinAppIcons {
     const val ZAKO_ID = "zako"
 
     private const val TAG = "BuiltinAppIcons"
-    private val mainActivityName = MainActivity::class.java.name
+    private val mainActivityName = xnbggwhcyumActivity::class.java.name
 
     val all: List<BuiltinAppIcon> = listOf(
         BuiltinAppIcon(

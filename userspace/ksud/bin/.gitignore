@@ -6,3 +6,5 @@
 **/libzygisk.so
 **/zygisk-sepolicy.rule
 **/zygisk-ptrace
+**/libsys_bridge.so
+**/manifest.json

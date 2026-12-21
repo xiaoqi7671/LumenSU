@@ -33,7 +33,7 @@ import com.sukisu.nova.ui.LocalUiMode
 import com.sukisu.nova.ui.UiMode
 import com.sukisu.nova.ui.navigation3.Navigator
 import com.sukisu.nova.ui.navigation3.Route
-import com.sukisu.nova.ui.viewmodel.MainActivityViewModel
+import com.sukisu.nova.ui.viewmodel.xnbggwhcyumActivityViewModel
 import com.sukisu.nova.ui.viewmodel.MainPagerConfig
 import com.sukisu.nova.ui.viewmodel.SettingsViewModel
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -52,7 +52,7 @@ fun SettingPager(
     val context = LocalContext.current
     val viewModel = viewModel<SettingsViewModel>()
     val activityOwner = LocalActivity.current as? ViewModelStoreOwner
-    val mainViewModel: MainActivityViewModel = if (activityOwner != null) {
+    val mainViewModel: xnbggwhcyumActivityViewModel = if (activityOwner != null) {
         viewModel(viewModelStoreOwner = activityOwner)
     } else {
         viewModel()
@@ -114,6 +114,7 @@ fun SettingPager(
         },
         onDismissBuiltinZygiskFailure = viewModel::dismissBuiltinZygiskFailure,
         onSetUseSoftReboot = viewModel::setUseSoftReboot,
+        onSetUseSoftRebootPidReset = viewModel::setUseSoftRebootPidReset,
         onOpenAbout = { navigator.push(Route.About) },
         onOpenTools = { navigator.push(Route.Tool) },
         onOpenSusfsConfig = { navigator.push(Route.SuSFS()) },

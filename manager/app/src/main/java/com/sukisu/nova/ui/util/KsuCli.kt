@@ -28,6 +28,7 @@ import com.sukisu.nova.core.utils.DataSourceChannel
 import com.sukisu.nova.data.registry.DownloadVerificationException
 import com.sukisu.nova.data.registry.RegistryDownloadStore
 import com.sukisu.nova.data.registry.copyForInstall
+import com.sukisu.nova.data.repository.isSoftRebootPidResetPreferred
 import com.sukisu.nova.ksuApp
 import com.sukisu.nova.ui.screen.susfs.util.SuSFSConfig
 import okhttp3.OkHttpClient
@@ -47,7 +48,7 @@ import java.util.zip.ZipFile
 private const val TAG = "KsuCli"
 
 fun getKsuDaemonPath(): String {
-    return ksuApp.applicationInfo.nativeLibraryDir + File.separator + "libksud.so"
+    return ksuApp.applicationInfo.nativeLibraryDir + File.separator + "libduuoedsxfh.so"
 }
 
 // Single-quote a value for safe interpolation
@@ -654,7 +655,8 @@ private fun readMagic(channel: DataSourceChannel): String {
 
 fun reboot(reason: String = "") {
     if (reason == "soft_reboot") {
-        execKsud("soft-reboot", newShell = true, globalMnt = true)
+        val args = if (isSoftRebootPidResetPreferred()) "soft-reboot" else "soft-reboot --no-pid-reset"
+        execKsud(args, newShell = true, globalMnt = true)
         return
     }
     val shell = getRootShell()
@@ -1651,7 +1653,7 @@ data class BuiltinZygiskStatus(
 data class BuiltinZygiskConfig(
     val anonymousMemory: Boolean = false,
     val customLinker: Boolean = false,
-    val detachInitAfterBoot: Boolean = false,
+    val initAgent: Boolean = true,
     // "yukiplt" or "lsplt"
     val pltEngine: String = "yukiplt",
 )
@@ -1664,7 +1666,7 @@ fun getBuiltinZygiskConfig(): BuiltinZygiskConfig {
         BuiltinZygiskConfig(
             anonymousMemory = json.optString("anonymous_memory") == "1",
             customLinker = json.optString("custom_linker") == "1",
-            detachInitAfterBoot = json.optString("detach_init_after_boot") == "1",
+            initAgent = json.optString("init_agent", "1") != "0",
             pltEngine = json.optString("plt_engine", "yukiplt").ifEmpty { "yukiplt" },
         )
     }.getOrDefault(BuiltinZygiskConfig())

@@ -152,7 +152,36 @@ fn wait_for_boot_completed() -> Result<()> {
     Ok(())
 }
 
-pub fn soft_reboot() -> Result<()> {
+const NS_LAST_PID_PATH: &str = "/proc/sys/kernel/ns_last_pid";
+const PID_RESET_TARGET: &str = "1699";
+
+/// Move the kernel's next-PID cursor back to the low range right before
+/// services (zygote/system_server) are started again. A soft reboot keeps the
+/// kernel alive, so without this the new processes would inherit the high PID
+/// counter left by the previous userspace session.
+fn reset_pid_counter_before_start() -> bool {
+    match std::fs::read_to_string(NS_LAST_PID_PATH) {
+        Ok(current) => match std::fs::write(NS_LAST_PID_PATH, format!("{PID_RESET_TARGET}\n")) {
+            Ok(()) => {
+                info!(
+                    "reset ns_last_pid: {} -> {PID_RESET_TARGET}",
+                    current.trim()
+                );
+                true
+            }
+            Err(e) => {
+                info!("ns_last_pid not writable ({e}), skip PID reset");
+                false
+            }
+        },
+        Err(e) => {
+            info!("ns_last_pid unavailable ({e}), skip PID reset");
+            false
+        }
+    }
+}
+
+pub fn soft_reboot(no_pid_reset: bool) -> Result<()> {
     // check it avoid user click "soft_reboot" in manager when version mismatch
     if let Err(e) = ksucalls::ensure_uapi_version_matched() {
         error!("{e:#}, skip soft_reboot");
@@ -217,6 +246,11 @@ pub fn soft_reboot() -> Result<()> {
 
     info!("post-fs-data");
     on_post_fs_data()?;
+    if !no_pid_reset {
+        reset_pid_counter_before_start();
+    } else {
+        info!("PID counter reset disabled by option");
+    }
     info!("start");
     let status = Command::new("start").status().context("start failed")?;
     if !status.success() {

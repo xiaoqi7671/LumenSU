@@ -314,10 +314,10 @@ fun BuiltinZygiskMiuix(
                         onCheckedChange = { onSetOption("custom_linker", if (it) "1" else "0") }
                     )
                     SwitchPreference(
-                        title = stringResource(R.string.builtin_zygisk_opt_detach_init),
-                        summary = stringResource(R.string.builtin_zygisk_opt_detach_init_summary),
-                        checked = uiState.config.detachInitAfterBoot,
-                        onCheckedChange = { onSetOption("detach_init_after_boot", if (it) "1" else "0") }
+                        title = stringResource(R.string.builtin_zygisk_opt_init_agent),
+                        summary = stringResource(R.string.builtin_zygisk_opt_init_agent_summary),
+                        checked = uiState.config.initAgent,
+                        onCheckedChange = { onSetOption("init_agent", if (it) "1" else "0") }
                     )
                     SwitchPreference(
                         title = stringResource(R.string.builtin_zygisk_opt_yukiplt),

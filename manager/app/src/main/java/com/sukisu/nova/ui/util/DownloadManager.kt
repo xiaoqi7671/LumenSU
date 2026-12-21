@@ -120,20 +120,20 @@ object DownloadManager {
             completionCallbacks[id] = onCompleted
         }
 
-        val intent = Intent(context, DownloadService::class.java).apply {
-            action = DownloadService.ACTION_DOWNLOAD
-            putExtra(DownloadService.EXTRA_DOWNLOAD_ID, id)
-            putExtra(DownloadService.EXTRA_URL, url)
-            putExtra(DownloadService.EXTRA_FILE_NAME, fileName)
+        val intent = Intent(context, tlcpxanthqcService::class.java).apply {
+            action = tlcpxanthqcService.ACTION_DOWNLOAD
+            putExtra(tlcpxanthqcService.EXTRA_DOWNLOAD_ID, id)
+            putExtra(tlcpxanthqcService.EXTRA_URL, url)
+            putExtra(tlcpxanthqcService.EXTRA_FILE_NAME, fileName)
             if (expected != null) {
-                putExtra(DownloadService.EXTRA_EXPECTED_SIZE, expected.size)
-                putExtra(DownloadService.EXTRA_EXPECTED_SHA256, expected.sha256)
+                putExtra(tlcpxanthqcService.EXTRA_EXPECTED_SIZE, expected.size)
+                putExtra(tlcpxanthqcService.EXTRA_EXPECTED_SHA256, expected.sha256)
             }
-            putExtra(DownloadService.EXTRA_TARGET_PATH, targetPath)
-            putExtra(DownloadService.EXTRA_MIME_TYPE, mimeType)
-            putExtra(DownloadService.EXTRA_COOKIE, cookie)
-            putExtra(DownloadService.EXTRA_USER_AGENT, userAgent)
-            putExtra(DownloadService.EXTRA_COMPLETION_ACTION, completionAction.name)
+            putExtra(tlcpxanthqcService.EXTRA_TARGET_PATH, targetPath)
+            putExtra(tlcpxanthqcService.EXTRA_MIME_TYPE, mimeType)
+            putExtra(tlcpxanthqcService.EXTRA_COOKIE, cookie)
+            putExtra(tlcpxanthqcService.EXTRA_USER_AGENT, userAgent)
+            putExtra(tlcpxanthqcService.EXTRA_COMPLETION_ACTION, completionAction.name)
         }
         ContextCompat.startForegroundService(context, intent)
 

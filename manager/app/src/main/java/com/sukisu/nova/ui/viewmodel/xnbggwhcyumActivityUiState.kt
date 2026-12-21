@@ -5,7 +5,7 @@ import com.sukisu.nova.ui.UiMode
 import com.sukisu.nova.ui.theme.AppSettings
 
 @Immutable
-data class MainActivityUiState(
+data class xnbggwhcyumActivityUiState(
     val appSettings: AppSettings,
     val pageScale: Float,
     val enableBlur: Boolean,

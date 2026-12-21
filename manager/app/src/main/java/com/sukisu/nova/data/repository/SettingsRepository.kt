@@ -157,6 +157,8 @@ interface SettingsRepository {
     var autoJailbreak: Boolean
     var builtinZygisk: Boolean
     var useSoftReboot: Boolean
+    var useSoftRebootPidReset: Boolean
+    suspend fun isSoftRebootPidResetSupported(): Boolean
     val intentToken: String
 
     suspend fun getSuCompatStatus(): String

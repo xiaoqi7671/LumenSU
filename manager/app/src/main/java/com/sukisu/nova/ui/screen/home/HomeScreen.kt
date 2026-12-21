@@ -37,7 +37,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.sukisu.nova.R
-import com.sukisu.nova.magica.MagicaService
+import com.sukisu.nova.magica.tbndrhohdgvService
 import com.sukisu.nova.ui.LocalMainPagerState
 import com.sukisu.nova.ui.LocalUiMode
 import com.sukisu.nova.ui.UiMode
@@ -150,7 +150,7 @@ fun HomePager(
         },
         onJailbreakClick = {
             loadingDialog.showLoading()
-            context.startService(Intent(context, MagicaService::class.java))
+            context.startService(Intent(context, tbndrhohdgvService::class.java))
             // Manager will be force-stopped and restarted by late-load on success.
             // If that doesn't happen within timeout, jailbreak likely failed.
             scope.launch(Dispatchers.IO) {

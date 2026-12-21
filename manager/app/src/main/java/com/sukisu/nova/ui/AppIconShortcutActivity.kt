@@ -30,11 +30,11 @@ class AppIconShortcutActivity : ComponentActivity() {
             if (component != null) {
                 startActivity(Intent(launcherIntent).setComponent(component))
             } else {
-                startActivity(Intent(this, MainActivity::class.java))
+                startActivity(Intent(this, xnbggwhcyumActivity::class.java))
             }
         } catch (_: Throwable) {
             // The active launcher entry can be changed between resolution and launch.
-            runCatching { startActivity(Intent(this, MainActivity::class.java)) }
+            runCatching { startActivity(Intent(this, xnbggwhcyumActivity::class.java)) }
         } finally {
             finish()
         }

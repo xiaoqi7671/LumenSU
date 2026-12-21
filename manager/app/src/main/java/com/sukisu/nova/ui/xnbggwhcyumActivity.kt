@@ -177,7 +177,7 @@ import com.sukisu.nova.ui.util.install
 import com.sukisu.nova.ui.util.LocalPageBackdrop
 import com.sukisu.nova.ui.util.rememberBlurBackdrop
 import com.sukisu.nova.ui.util.rememberContentReady
-import com.sukisu.nova.ui.viewmodel.MainActivityViewModel
+import com.sukisu.nova.ui.viewmodel.xnbggwhcyumActivityViewModel
 import com.sukisu.nova.ui.viewmodel.MainPagerConfig
 import com.sukisu.nova.ui.viewmodel.ModuleViewModel
 import com.sukisu.nova.ui.viewmodel.SettingsViewModel
@@ -200,7 +200,7 @@ import androidx.core.graphics.drawable.toDrawable
 import com.sukisu.nova.R
 
 
-class MainActivity : ComponentActivity() {
+class xnbggwhcyumActivity : ComponentActivity() {
     private val intentChannel = Channel<Intent>(capacity = Channel.BUFFERED)
 
     override fun attachBaseContext(newBase: android.content.Context) {
@@ -225,7 +225,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) intent?.let { intentChannel.trySend(it) }
 
         setContent {
-            val viewModel = viewModel<MainActivityViewModel>()
+            val viewModel = viewModel<xnbggwhcyumActivityViewModel>()
             val moduleViewModel = viewModel<ModuleViewModel>()
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
             val selectedMainPage by viewModel.selectedMainPage.collectAsStateWithLifecycle()
