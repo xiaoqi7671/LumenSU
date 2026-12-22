@@ -50,8 +50,8 @@ pub fn get_apk_signature(apk: &str) -> Result<(u32, String)> {
     ensure!(size_of_block == size8, "not a signed apk");
 
     let mut v2_signing: Option<(u32, String)> = None;
-    let mut v3_signing_exist = false;
-    let mut v3_1_signing_exist = false;
+    let mut v3_signing: Option<(u32, String)> = None;
+    let mut v3_1_signing: Option<(u32, String)> = None;
 
     loop {
         let mut id = [0u8; 4];
@@ -68,11 +68,13 @@ pub fn get_apk_signature(apk: &str) -> Result<(u32, String)> {
         if id == 0x7109_871a_u32 {
             v2_signing = Some(calc_cert_sha256(&mut f, &mut size4, &mut offset)?);
         } else if id == 0xf053_68c0_u32 {
-            // v3 signature scheme
-            v3_signing_exist = true;
+            // v3 signature scheme. Its signer block has the same leading
+            // signer/signed-data/certificates layout as v2, so cert extraction
+            // is shared; min/max SDK fields after certificates are skipped.
+            v3_signing = Some(calc_cert_sha256(&mut f, &mut size4, &mut offset)?);
         } else if id == 0x1b93_ad61_u32 {
-            // v3.1 signature scheme: credits to vvb2060
-            v3_1_signing_exist = true;
+            // v3.1 signature scheme: credits to vvb2060. Same certificate layout as v3.
+            v3_1_signing = Some(calc_cert_sha256(&mut f, &mut size4, &mut offset)?);
         }
 
         f.seek(SeekFrom::Current(
@@ -80,11 +82,13 @@ pub fn get_apk_signature(apk: &str) -> Result<(u32, String)> {
         ))?;
     }
 
-    if v3_signing_exist || v3_1_signing_exist {
-        return Err(anyhow::anyhow!("Unexpected v3 signature found!"));
-    }
-
-    v2_signing.ok_or_else(|| anyhow::anyhow!("No signature found!"))
+    // Prefer the newest scheme actually used by Android: v3/v3.1 carry the
+    // current signer (including rotated keys), while v2 may still hold the
+    // legacy signer. Keep v2 as fallback for v2-only APKs.
+    v3_1_signing
+        .or(v3_signing)
+        .or(v2_signing)
+        .ok_or_else(|| anyhow::anyhow!("No signature found!"))
 }
 
 fn calc_cert_sha256(
