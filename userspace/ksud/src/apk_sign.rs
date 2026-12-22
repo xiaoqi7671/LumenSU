@@ -82,12 +82,13 @@ pub fn get_apk_signature(apk: &str) -> Result<(u32, String)> {
         ))?;
     }
 
-    // Prefer the newest scheme actually used by Android: v3/v3.1 carry the
-    // current signer (including rotated keys), while v2 may still hold the
-    // legacy signer. Keep v2 as fallback for v2-only APKs.
-    v3_1_signing
+    // Prefer the v2 block when present: the kernel's APK signature check
+    // (kernel/manager/apk_sign.c::check_v2_signature) validates the v2 signer
+    // certificate, so dynamic-manager hashes must match it. Still accept
+    // v3/v3.1-only APKs instead of rejecting them.
+    v2_signing
         .or(v3_signing)
-        .or(v2_signing)
+        .or(v3_1_signing)
         .ok_or_else(|| anyhow::anyhow!("No signature found!"))
 }
 
