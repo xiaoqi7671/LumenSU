@@ -5,10 +5,10 @@
 
 一个 Android 上基于内核的 root 方案，由 [`tiann/KernelSU`](https://github.com/tiann/KernelSU) 进化而来，添加了一些有趣的变更。
 
-[![最新发行](https://img.shields.io/github/v/release/SukiSU-Nova/SukiSU-Nova?label=Release&logo=github)](https://github.com/SukiSU-Nova/SukiSU-Nova/releases/latest)
+[![最新发行](https://img.shields.io/github/v/release/xiaoqi7671/SukiSU-Nova?label=Release&logo=github)](https://github.com/xiaoqi7671/SukiSU-Nova/releases/latest)
 [![频道](https://img.shields.io/badge/Follow-Telegram-blue.svg?logo=telegram)](https://t.me/Sukiksu)
 [![协议: GPL 3.0 or later](https://img.shields.io/badge/License-GPL%203.0%20or%20later-orange.svg?logo=gnu)](https://www.gnu.org/licenses/gpl-3.0.html)
-[![GitHub 协议](https://img.shields.io/github/license/SukiSU-Nova/SukiSU-Nova?logo=gnu)](/LICENSE)
+[![GitHub 协议](https://img.shields.io/github/license/xiaoqi7671/SukiSU-Nova?logo=gnu)](/LICENSE)
 
 ## 特性
 
@@ -100,7 +100,7 @@
 - [KernelPatch](https://github.com/bmax121/KernelPatch)：KernelPatch 是内核模块 APatch 实现的关键部分
 - NyaZygisk：内置 Zygisk 实现
 
-欢迎提交 PR；翻译请前往 [Weblate](https://hosted.weblate.org/projects/sukisu-ultra/)；问题反馈请开 [Issue](https://github.com/SukiSU-Nova/SukiSU-Nova/issues)。
+欢迎提交 PR；翻译请前往 [Weblate](https://hosted.weblate.org/projects/sukisu-ultra/)；问题反馈请开 [Issue](https://github.com/xiaoqi7671/SukiSU-Nova/issues)。
 
 <details>
 <summary>KernelSU 的鸣谢</summary>

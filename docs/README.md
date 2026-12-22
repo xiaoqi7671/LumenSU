@@ -5,10 +5,10 @@
 
 A kernel-based root solution for Android, evolved from [`tiann/KernelSU`](https://github.com/tiann/KernelSU) with some interesting changes added.
 
-[![Latest Release](https://img.shields.io/github/v/release/SukiSU-Nova/SukiSU-Nova?label=Release&logo=github)](https://github.com/SukiSU-Nova/SukiSU-Nova/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/xiaoqi7671/SukiSU-Nova?label=Release&logo=github)](https://github.com/xiaoqi7671/SukiSU-Nova/releases/latest)
 [![Channel](https://img.shields.io/badge/Follow-Telegram-blue.svg?logo=telegram)](https://t.me/Sukiksu)
 [![License: GPL 3.0 or later](https://img.shields.io/badge/License-GPL%203.0%20or%20later-orange.svg?logo=gnu)](https://www.gnu.org/licenses/gpl-3.0.html)
-[![GitHub License](https://img.shields.io/github/license/SukiSU-Nova/SukiSU-Nova?logo=gnu)](/LICENSE)
+[![GitHub License](https://img.shields.io/github/license/xiaoqi7671/SukiSU-Nova?logo=gnu)](/LICENSE)
 
 ## Features
 
@@ -100,7 +100,7 @@ To translate SukiSU Nova into your language, or improve existing translations, p
 - [KernelPatch](https://github.com/bmax121/KernelPatch): KernelPatch is a key part of the kernel module implementation in APatch
 - NyaZygisk: built-in Zygisk implementation
 
-PRs are welcome; for translations please go to [Weblate](https://hosted.weblate.org/projects/sukisu-ultra/); for issue reports please open an [Issue](https://github.com/SukiSU-Nova/SukiSU-Nova/issues).
+PRs are welcome; for translations please go to [Weblate](https://hosted.weblate.org/projects/sukisu-ultra/); for issue reports please open an [Issue](https://github.com/xiaoqi7671/SukiSU-Nova/issues).
 
 <details>
 <summary>KernelSU acknowledgements</summary>
