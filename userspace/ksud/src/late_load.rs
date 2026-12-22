@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use log::{info, warn};
 use std::fmt::Write as FmtWrite;
-use std::{process::Command, time::Instant};
+use std::time::Instant;
 
 use crate::module::{ScriptWait, handle_updated_modules, prune_modules};
 use crate::{assets, defs, init_event, metamodule, restorecon, utils};
@@ -36,7 +36,7 @@ fn dump_process_info(label: &str) {
 }
 
 pub fn run(
-    package_name: &str,
+    _package_name: &str,
     kmi: Option<String>,
     allow_shell: bool,
     spoof_release: Option<&String>,
@@ -193,18 +193,8 @@ pub fn run(
     // 13. Execute boot-completed stage scripts (non-blocking)
     init_event::run_stage("boot-completed", ScriptWait::NoWait);
 
-    // 14. Restart Manager so it gets a fresh ksu fd from the newly loaded kernel module
-    info!("Restarting KernelSU Manager {package_name}...");
-    let _ = Command::new("am")
-        .args(["force-stop", package_name])
-        .status();
-    let _ = Command::new("am")
-        .args([
-            "start",
-            "-n",
-            &format!("{package_name}/com.sukisu.nova.ui.xnbggwhcyumActivity"),
-        ])
-        .status();
+    // Do not force-stop or auto-launch the Manager after late-load.
+    // The user can open it manually when needed.
 
     Ok(())
 }
