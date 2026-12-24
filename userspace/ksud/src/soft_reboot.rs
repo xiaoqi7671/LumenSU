@@ -152,6 +152,23 @@ fn wait_for_boot_completed() -> Result<()> {
     Ok(())
 }
 
+/// The emulated soft reboot only cycles main-class services. Native services such as
+/// keystore2 stay alive across `stop`/`start` and keep a binder proxy to the previous
+/// system_server/PackageManager, so callers can no longer be resolved (for example
+/// attestationApplicationId becomes UnknownPackage). Once the new framework is up,
+/// restart keystore2 so it binds to the new PackageManager, matching a cold boot.
+fn restart_keystore2() {
+    info!("restarting keystore2 after soft reboot");
+    match Command::new("setprop")
+        .args(["ctl.restart", "keystore2"])
+        .status()
+    {
+        Ok(status) if status.success() => {}
+        Ok(status) => warn!("setprop ctl.restart keystore2 exited with {status}"),
+        Err(e) => warn!("failed to restart keystore2: {e}"),
+    }
+}
+
 const NS_LAST_PID_PATH: &str = "/proc/sys/kernel/ns_last_pid";
 const PID_RESET_TARGET: &str = "1699";
 
@@ -261,6 +278,7 @@ pub fn soft_reboot(no_pid_reset: bool) -> Result<()> {
     if let Err(e) = wait_for_boot_completed() {
         warn!("wait for boot completed failed: {e}");
     }
+    restart_keystore2();
     on_boot_completed();
 
     unsafe {
