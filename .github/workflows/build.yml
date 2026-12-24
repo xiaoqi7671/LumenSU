@@ -49,6 +49,20 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Restore fork shallow-history boundary
+        run: |
+          set -eux
+          # Local releases v3.0.1..v3.0.3 were built from a shallow clone rooted at
+          # this commit (50 commits at v3.0.3 -> versionCode 31046). Keep CI's
+          # `git rev-list --count HEAD` on the same basis so versionCode matches
+          # the fork's existing numbering instead of counting all upstream history.
+          boundary=a2bc43feb873c464fad372ef974b068ebad8574e
+          git cat-file -e "$boundary^{commit}"
+          echo "$boundary" > "$(git rev-parse --git-dir)/shallow"
+          test "$(git rev-list --count HEAD)" -lt 1000
+          echo "commit count: $(git rev-list --count HEAD)"
+          echo "describe: $(git describe --tags --always)"
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
