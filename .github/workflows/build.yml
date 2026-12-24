@@ -1,0 +1,167 @@
+name: Build SukiSU-Nova (GitHub)
+
+# 自包含的 GitHub-hosted 构建流程：
+# - 只编 arm64 的 ksud 和 manager release APK
+# - 内置 Zygisk / LKM / ksuinit 使用 .github/ci-assets 里的预构建包（与本地流程一致）
+# - 产物以 workflow artifact 交付，不改 tag、不自动发 Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'userspace/**'
+      - 'manager/**'
+      - '.github/workflows/build.yml'
+      - '.github/ci-assets/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'repack_apk.py'
+      - 'split_apk_by_arch.py'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'userspace/**'
+      - 'manager/**'
+      - '.github/workflows/build.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/30.0.16248370
+      LIBCLANG_PATH: /usr/local/lib/android/sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/lib
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          set -eux
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --channel=3 --install \
+            "platforms;android-37.2" \
+            "build-tools;37.0.0" \
+            "ndk;30.0.16248370" \
+            "cmake;3.31.6" \
+            "cmake;4.1.2"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install native build dependencies
+        run: |
+          set -eux
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
+          cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Restore embedded aarch64 assets
+        run: |
+          set -eux
+          tar -xzf .github/ci-assets/builtin-assets-aarch64-v2.7.0.tar.gz -C userspace/ksud/bin/
+          ls -la userspace/ksud/bin/aarch64
+
+      - name: Build ksud (arm64-v8a, API 26)
+        run: |
+          set -eux
+          touch userspace/ksud/build.rs
+          cargo ndk -t arm64-v8a -P 26 build --release -p ksud
+          install -Dm755 target/aarch64-linux-android/release/ksud \
+            manager/app/src/main/jniLibs/arm64-v8a/libduuoedsxfh.so
+
+      - name: Prepare signing config
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eux
+          test -n "$KEYSTORE_BASE64"
+          echo "$KEYSTORE_BASE64" | base64 -d > manager/key.jks
+          {
+            echo "KEYSTORE_FILE=key.jks"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+          } >> manager/gradle.properties
+
+      - name: Build manager release APK
+        working-directory: manager
+        run: |
+          set -eux
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
+            --console=plain \
+            -x bundleKpmModules -x downloadKpmTools
+
+      - name: Split and sign arm64 APK (v2-only)
+        env:
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eux
+          apk="$(find manager/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+          test -n "$apk"
+          mkdir -p dist
+          python3 split_apk_by_arch.py \
+            -i "$apk" -a arm64-v8a -o dist \
+            -K manager/key.jks -A "$KEY_ALIAS" \
+            -P "$KEYSTORE_PASSWORD" -S "$KEY_PASSWORD"
+          cp target/aarch64-linux-android/release/ksud dist/ksud-aarch64-linux-android
+          ls -lh dist
+
+      - name: Verify APK signature and version
+        run: |
+          set -eux
+          apk="$(find dist -maxdepth 1 -name '*-arm64-v8a-release.apk' | head -n 1)"
+          bt="$ANDROID_SDK_ROOT/build-tools/37.0.0"
+          "$bt/aapt2" dump badging "$apk" | head -n 5
+          "$bt/apksigner" verify --print-certs --verbose "$apk"
+          sha256sum "$apk" dist/ksud-aarch64-linux-android
+          {
+            echo "### Build artifacts"
+            echo "| File | SHA-256 |"
+            echo "|---|---|"
+            for f in "$apk" dist/ksud-aarch64-linux-android; do
+              echo "| $(basename "$f") | $(sha256sum "$f" | cut -d' ' -f1) |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload arm64 APK and ksud
+        uses: actions/upload-artifact@v4
+        with:
+          name: SukiSU-Nova-arm64-${{ github.run_number }}
+          path: |
+            dist/*.apk
+            dist/ksud-aarch64-linux-android
+          if-no-files-found: error
+          retention-days: 14
