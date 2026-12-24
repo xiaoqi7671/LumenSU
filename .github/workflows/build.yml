@@ -55,14 +55,19 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK packages
         run: |
           set -eux
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --channel=3 --install \
+          # GitHub-hosted ubuntu-latest already has the SDK + cmdline-tools; don't use
+          # android-actions/setup-android@v3 (it runs `sdkmanager tools`, removed in
+          # newer cmdline-tools).
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+          fi
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --channel=3 --install \
             "platforms;android-37.2" \
             "build-tools;37.0.0" \
             "ndk;30.0.16248370" \
