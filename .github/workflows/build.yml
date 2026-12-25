@@ -317,6 +317,10 @@ jobs:
             read -r triple api abi <<<"$spec"
             echo "=== building ksud for ${triple} (API ${api} -> ${abi}) ==="
             source .github/scripts/setup-rust-build.sh "$triple" "$api"
+            if [ "$triple" = riscv64-linux-android ]; then
+              # NDK 30's sys/cdefs.h rejects unversioned target triples in bindgen.
+              export BINDGEN_EXTRA_CLANG_ARGS_riscv64_linux_android="${BINDGEN_EXTRA_CLANG_ARGS_riscv64_linux_android} --target=riscv64-linux-android${api}"
+            fi
             case "$triple" in
               riscv64-*)
                 cargo +nightly-2026-09-23 build --config .github/riscv64-cargo.toml \
