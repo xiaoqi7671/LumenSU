@@ -311,7 +311,7 @@ jobs:
             "aarch64-linux-android 26 arm64-v8a"
             "armv7-linux-androideabi 26 armeabi-v7a"
             "x86_64-linux-android 26 x86_64"
-            "riscv64-linux-android 35 riscv64"
+            "riscv64-linux-android 37 riscv64"
           )
           for spec in "${targets[@]}"; do
             read -r triple api abi <<<"$spec"
