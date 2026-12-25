@@ -8,6 +8,11 @@ name: Build SukiSU-Nova (GitHub)
 
 on:
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Tag, branch or commit to build (empty = current ref)'
+        required: false
+        default: ''
   push:
     branches: [ main ]
     paths:
@@ -34,7 +39,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: github-build-${{ github.ref }}
+  group: github-build-${{ inputs.source_ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -46,6 +51,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.source_ref || github.ref }}
           fetch-depth: 0
 
       - name: Calculate fork version code
@@ -100,17 +106,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.source_ref || github.ref }}
           fetch-depth: 0
 
       - name: Build kernelsu.ko with fork version code
         env:
           KMI: ${{ matrix.kmi }}
           KSU_VERSION_CODE: ${{ needs.version.outputs.version_code }}
+          SOURCE_REF: ${{ inputs.source_ref }}
         run: |
           set -eux
           cd kernel
           set -- CONFIG_KSU=m CONFIG_KPM=y CC=clang "KSU_VERSION=${KSU_VERSION_CODE}"
-          build_ref="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}"
+          build_ref="${SOURCE_REF:-${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}}"
           if [ -n "$build_ref" ] && [ "$build_ref" != HEAD ]; then
             set -- "$@" "KSU_BUILD_REF=${build_ref}"
           fi
@@ -147,7 +155,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.source_ref || github.ref }}
           fetch-depth: 0
+
+      - name: Ensure fork CI assets for historical refs
+        run: |
+          set -eux
+          if [ ! -f .github/ci-assets/builtin-assets-aarch64-v2.7.0.tar.gz ]; then
+            git fetch origin main --no-tags
+            git checkout FETCH_HEAD -- .github/ci-assets
+          fi
 
       - name: Restore fork shallow-history boundary
         run: |
