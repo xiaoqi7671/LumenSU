@@ -429,8 +429,14 @@ class HomeViewModel(
             isManager = isManager,
             isManagerPrBuild = BuildConfig.IS_PR_BUILD,
             isKernelPrBuild = Natives.isPrBuild,
-            requiresNewKernel = isManager && Natives.managerUAPIVersion > Natives.kernelUAPIVersion,
-            requiresNewManager = isManager && Natives.managerUAPIVersion < Natives.kernelUAPIVersion,
+            requiresNewKernel = isManager && (
+                Natives.managerUAPIVersion > Natives.kernelUAPIVersion ||
+                    (ksuVersion != null && ksuVersion.toLong() < managerVersion.versionCode)
+                ),
+            requiresNewManager = isManager && (
+                Natives.managerUAPIVersion < Natives.kernelUAPIVersion ||
+                    (ksuVersion != null && ksuVersion.toLong() > managerVersion.versionCode)
+                ),
             kernelUAPIVersion = kernelUAPIVersion,
             managerUAPIVersion = managerUAPIVersion,
             isRootAvailable = isRootAvailable,

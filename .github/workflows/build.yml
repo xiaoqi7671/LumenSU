@@ -117,7 +117,11 @@ jobs:
         run: |
           set -eux
           cd kernel
-          set -- CONFIG_KSU=m CONFIG_KPM=y CC=clang "KSU_VERSION=${KSU_VERSION_CODE}"
+          set -- CONFIG_KSU=m CONFIG_KPM=y CC=clang \
+            "KSU_VERSION=${KSU_VERSION_CODE}" \
+            "KSU_PACKAGE_NAME=com.sukisu.nova" \
+            "KSU_EXPECTED_SIZE=0x311" \
+            "KSU_EXPECTED_HASH=e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8"
           build_ref="${SOURCE_REF:-${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}}"
           if [ -n "$build_ref" ] && [ "$build_ref" != HEAD ]; then
             set -- "$@" "KSU_BUILD_REF=${build_ref}"
@@ -131,6 +135,7 @@ jobs:
           cp kernelsu.ko "${out}/${KMI}_kernelsu.ko"
           llvm-strip -d "${out}/${KMI}_kernelsu.ko"
           grep -aFq "welcome to KernelSU version ${KSU_VERSION_CODE}" "${out}/${KMI}_kernelsu.ko"
+          grep -aFq "e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" "${out}/${KMI}_kernelsu.ko"
           ls -lh "${out}/${KMI}_kernelsu.ko"
 
       - name: Upload kernelsu.ko
@@ -231,8 +236,65 @@ jobs:
           test "$(ls lkm-assets/*_kernelsu.ko | wc -l)" -eq 9
           for ko in lkm-assets/*_kernelsu.ko; do
             grep -aFq "welcome to KernelSU version ${VERSION_CODE}" "$ko"
+            grep -aFq "e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" "$ko"
           done
           ls -la userspace/ksud/bin/aarch64
+
+      - name: Randomize packaged manager identity
+        id: identity
+        run: |
+          set -eux
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import pathlib, secrets, string
+
+          root = pathlib.Path("manager/app/src/main")
+          rand = lambda n: "".join(secrets.choice(string.ascii_lowercase) for _ in range(n))
+          ksud_lib = f"lib{rand(10)}.so"
+          core_lib = rand(11)
+          mapping = {
+              "libduuoedsxfh.so": ksud_lib,
+              "gvcjmoqaexw": core_lib,
+              "ocmiokrnklh": rand(11),
+              "xblvmqrmabm": rand(11),
+              "xnbggwhcyum": rand(11),
+              "veyzmyonnjv": rand(11),
+              "tlcpxanthqc": rand(11),
+              "tbndrhohdgv": rand(11),
+          }
+          exts = {".kt", ".java", ".xml", ".cc", ".c", ".h"}
+          for p in root.rglob("*"):
+              if not p.is_file() or p.suffix not in exts and p.name != "CMakeLists.txt":
+                  continue
+              text = p.read_text(encoding="utf-8")
+              new = text
+              for old, new_value in mapping.items():
+                  new = new.replace(old, new_value)
+              if new != text:
+                  p.write_text(new, encoding="utf-8")
+          for p in list(root.rglob("*")):
+              if not p.is_file() or "jniLibs" in p.parts:
+                  continue
+              new_name = p.name
+              for old, new_value in mapping.items():
+                  new_name = new_name.replace(old, new_value)
+              if new_name != p.name:
+                  p.rename(p.with_name(new_name))
+          leftovers = []
+          for p in root.rglob("*"):
+              if not p.is_file() or p.suffix not in exts and p.name != "CMakeLists.txt":
+                  continue
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              for old in mapping:
+                  if old in text or old in p.name:
+                      leftovers.append(f"{p}: {old}")
+          if leftovers:
+              raise SystemExit("unrandomized identity remains: " + ", ".join(leftovers))
+          print(f"KSUD_LIB={ksud_lib}")
+          print(f"CORE_LIB={core_lib}")
+          print(f"IDENTITY_APP={mapping['ocmiokrnklh']}")
+          print(f"IDENTITY_PRELOAD={mapping['xblvmqrmabm']}")
+          PY
+          rm -f manager/app/src/main/jniLibs/*/libduuoedsxfh.so
 
       - name: Build ksud (arm64-v8a, API 26)
         run: |
@@ -240,8 +302,9 @@ jobs:
           touch userspace/ksud/build.rs
           cargo ndk -t arm64-v8a -P 26 build --release -p ksud
           grep -aFq "$VERSION_CODE" target/aarch64-linux-android/release/ksud
+          test -n "${KSUD_LIB:-}"
           install -Dm755 target/aarch64-linux-android/release/ksud \
-            manager/app/src/main/jniLibs/arm64-v8a/libduuoedsxfh.so
+            "manager/app/src/main/jniLibs/arm64-v8a/${KSUD_LIB}"
 
       - name: Prepare signing config
         env:
@@ -294,7 +357,19 @@ jobs:
           badging="$("$bt/aapt2" dump badging "$apk")"
           echo "$badging" | head -n 5
           echo "$badging" | grep -Fq "versionCode='${VERSION_CODE}'"
-          "$bt/apksigner" verify --print-certs --verbose "$apk"
+          "$bt/apksigner" verify --print-certs --verbose "$apk" | tee apk-verify.txt
+          grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true" apk-verify.txt
+          grep -Fq "Verified using v3 scheme (APK Signature Scheme v3): false" apk-verify.txt
+          grep -Fq "Verified using v4 scheme (APK Signature Scheme v4): false" apk-verify.txt
+          grep -Fq "certificate SHA-256 digest: e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" apk-verify.txt
+          test -n "${KSUD_LIB:-}"
+          test -n "${CORE_LIB:-}"
+          unzip -l "$apk" | grep -E "lib/arm64-v8a/.*\.so"
+          ! unzip -l "$apk" | grep -Fq "lib/arm64-v8a/libduuoedsxfh.so"
+          ! unzip -l "$apk" | grep -Fq "lib/arm64-v8a/libgvcjmoqaexw.so"
+          test "$(unzip -l "$apk" | awk '/lib\/arm64-v8a\/.*\.so$/ {n++} END{print n+0}')" -eq 4
+          embedded_sha="$(unzip -p "$apk" "lib/arm64-v8a/${KSUD_LIB}" | sha256sum | cut -d' ' -f1)"
+          test "$embedded_sha" = "$(sha256sum dist/ksud-aarch64-linux-android | cut -d' ' -f1)"
           sha256sum "$apk" dist/ksud-aarch64-linux-android
           {
             echo "### Build artifacts"
