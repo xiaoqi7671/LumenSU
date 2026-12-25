@@ -1,8 +1,9 @@
 name: Build SukiSU-Nova (GitHub)
 
 # 自包含的 GitHub-hosted 构建流程：
-# - 只编 arm64 的 ksud 和 manager release APK
-# - 内置 Zygisk / LKM / ksuinit 使用 .github/ci-assets 里的预构建包（与本地流程一致）
+# - 用同一份 fork 版本号重建 arm64 的内嵌 LKM、ksud 和 manager release APK
+# - 内置 Zygisk / ksuinit 使用 .github/ci-assets 里的预构建包
+# - manager 构建不再跳过 KPM 工具/模块下载，产物保持与完整构建一致
 # - 产物以 workflow artifact 交付，不改 tag、不自动发 Release
 
 on:
@@ -12,6 +13,7 @@ on:
     paths:
       - 'userspace/**'
       - 'manager/**'
+      - 'kernel/**'
       - '.github/workflows/build.yml'
       - '.github/ci-assets/**'
       - 'Cargo.toml'
@@ -23,6 +25,7 @@ on:
     paths:
       - 'userspace/**'
       - 'manager/**'
+      - 'kernel/**'
       - '.github/workflows/build.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -35,7 +38,103 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate fork version code
+        id: version
+        run: |
+          set -eux
+          # Local releases v3.0.1..v3.0.3 were built from a shallow clone rooted at
+          # this commit (50 commits at v3.0.3 -> versionCode 31046). Keep every
+          # job on the same basis so LKM, ksud and manager share one versionCode
+          # instead of counting all upstream history.
+          boundary=a2bc43feb873c464fad372ef974b068ebad8574e
+          git cat-file -e "$boundary^{commit}"
+          echo "$boundary" > "$(git rev-parse --git-dir)/shallow"
+          commit_count="$(git rev-list --count HEAD)"
+          test "$commit_count" -lt 1000
+          version_code=$((30000 + commit_count + 996))
+          echo "commit count: $commit_count"
+          echo "describe: $(git describe --tags --always)"
+          echo "version_code: $version_code"
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
+
+  build-lkm:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kmi: android12-5.10
+            image: ghcr.io/ylarod/ddk-min:android12-5.10-20260828
+          - kmi: android13-5.10
+            image: ghcr.io/ylarod/ddk-min:android13-5.10-20260828
+          - kmi: android13-5.15
+            image: ghcr.io/ylarod/ddk-min:android13-5.15-20260828
+          - kmi: android14-5.15
+            image: ghcr.io/ylarod/ddk-min:android14-5.15-20260828
+          - kmi: android14-6.1
+            image: ghcr.io/ylarod/ddk-min:android14-6.1-20260828
+          - kmi: android15-6.6
+            image: ghcr.io/ylarod/ddk-min:android15-6.6-20260828
+          - kmi: android16-6.12
+            image: ghcr.io/ylarod/ddk-min:android16-6.12-20260828
+          - kmi: android17-6.18-kg5
+            image: ghcr.io/ylarod/ddk-min:android17-6.18-kg5-20261202
+          - kmi: android17-6.18-kg6
+            image: ghcr.io/ylarod/ddk-min:android17-6.18-kg6-20261202
+    container:
+      image: ${{ matrix.image }}
+      options: --privileged
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build kernelsu.ko with fork version code
+        env:
+          KMI: ${{ matrix.kmi }}
+          KSU_VERSION_CODE: ${{ needs.version.outputs.version_code }}
+        run: |
+          set -eux
+          cd kernel
+          set -- CONFIG_KSU=m CONFIG_KPM=y CC=clang "KSU_VERSION=${KSU_VERSION_CODE}"
+          build_ref="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}"
+          if [ -n "$build_ref" ] && [ "$build_ref" != HEAD ]; then
+            set -- "$@" "KSU_BUILD_REF=${build_ref}"
+          fi
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            set -- "$@" "KSU_IS_PR_BUILD=1"
+          fi
+          make "$@"
+          out="${GITHUB_WORKSPACE}/out/lkm"
+          mkdir -p "$out"
+          cp kernelsu.ko "${out}/${KMI}_kernelsu.ko"
+          llvm-strip -d "${out}/${KMI}_kernelsu.ko"
+          grep -aFq "welcome to KernelSU version ${KSU_VERSION_CODE}" "${out}/${KMI}_kernelsu.ko"
+          ls -lh "${out}/${KMI}_kernelsu.ko"
+
+      - name: Upload kernelsu.ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: out/lkm/${{ matrix.kmi }}_kernelsu.ko
+          if-no-files-found: error
+          retention-days: 14
+
   build-android:
+    needs: [version, build-lkm]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -43,6 +142,7 @@ jobs:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/30.0.16248370
       LIBCLANG_PATH: /usr/local/lib/android/sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/lib
+      VERSION_CODE: ${{ needs.version.outputs.version_code }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -52,16 +152,15 @@ jobs:
       - name: Restore fork shallow-history boundary
         run: |
           set -eux
-          # Local releases v3.0.1..v3.0.3 were built from a shallow clone rooted at
-          # this commit (50 commits at v3.0.3 -> versionCode 31046). Keep CI's
-          # `git rev-list --count HEAD` on the same basis so versionCode matches
-          # the fork's existing numbering instead of counting all upstream history.
           boundary=a2bc43feb873c464fad372ef974b068ebad8574e
           git cat-file -e "$boundary^{commit}"
           echo "$boundary" > "$(git rev-parse --git-dir)/shallow"
-          test "$(git rev-list --count HEAD)" -lt 1000
-          echo "commit count: $(git rev-list --count HEAD)"
+          commit_count="$(git rev-list --count HEAD)"
+          actual=$((30000 + commit_count + 996))
+          test "$actual" = "$VERSION_CODE"
+          echo "commit count: $commit_count"
           echo "describe: $(git describe --tags --always)"
+          echo "versionCode: $actual"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -100,10 +199,22 @@ jobs:
           sudo apt-get install -y libclang-dev
           cargo install cargo-ndk --version 4.1.2 --locked
 
+      - name: Download rebuilt LKM modules
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lkm-*
+          path: lkm-assets
+          merge-multiple: true
+
       - name: Restore embedded aarch64 assets
         run: |
           set -eux
           tar -xzf .github/ci-assets/builtin-assets-aarch64-v2.7.0.tar.gz -C userspace/ksud/bin/
+          cp -f lkm-assets/*_kernelsu.ko userspace/ksud/bin/aarch64/
+          test "$(ls lkm-assets/*_kernelsu.ko | wc -l)" -eq 9
+          for ko in lkm-assets/*_kernelsu.ko; do
+            grep -aFq "welcome to KernelSU version ${VERSION_CODE}" "$ko"
+          done
           ls -la userspace/ksud/bin/aarch64
 
       - name: Build ksud (arm64-v8a, API 26)
@@ -111,6 +222,7 @@ jobs:
           set -eux
           touch userspace/ksud/build.rs
           cargo ndk -t arm64-v8a -P 26 build --release -p ksud
+          grep -aFq "$VERSION_CODE" target/aarch64-linux-android/release/ksud
           install -Dm755 target/aarch64-linux-android/release/ksud \
             manager/app/src/main/jniLibs/arm64-v8a/libduuoedsxfh.so
 
@@ -138,8 +250,7 @@ jobs:
           chmod +x gradlew
           ./gradlew :app:assembleRelease --no-daemon --max-workers=2 \
             -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
-            --console=plain \
-            -x bundleKpmModules -x downloadKpmTools
+            --console=plain
 
       - name: Split and sign arm64 APK (v2-only)
         env:
@@ -163,7 +274,9 @@ jobs:
           set -eux
           apk="$(find dist -maxdepth 1 -name '*-arm64-v8a-release.apk' | head -n 1)"
           bt="$ANDROID_SDK_ROOT/build-tools/37.0.0"
-          "$bt/aapt2" dump badging "$apk" | head -n 5
+          badging="$("$bt/aapt2" dump badging "$apk")"
+          echo "$badging" | head -n 5
+          echo "$badging" | grep -Fq "versionCode='${VERSION_CODE}'"
           "$bt/apksigner" verify --print-certs --verbose "$apk"
           sha256sum "$apk" dist/ksud-aarch64-linux-android
           {
