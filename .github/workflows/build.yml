@@ -346,7 +346,13 @@ jobs:
             -i "$apk" -a arm64-v8a -o dist \
             -K manager/key.jks -A "$KEY_ALIAS" \
             -P "$KEYSTORE_PASSWORD" -S "$KEY_PASSWORD"
-          cp target/aarch64-linux-android/release/ksud dist/ksud-aarch64-linux-android
+          apk="$(find dist -maxdepth 1 -name '*-arm64-v8a-release.apk' | head -n 1)"
+          test -n "$apk"
+          # Gradle/AGP strips packaged jniLibs; publish the exact ksud that is
+          # embedded in the APK so the standalone asset and APK stay identical.
+          unzip -p "$apk" "lib/arm64-v8a/${KSUD_LIB}" > dist/ksud-aarch64-linux-android
+          chmod +x dist/ksud-aarch64-linux-android
+          grep -aFq "$VERSION_CODE" dist/ksud-aarch64-linux-android
           ls -lh dist
 
       - name: Verify APK signature and version
