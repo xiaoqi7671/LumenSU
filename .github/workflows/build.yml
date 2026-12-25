@@ -1,7 +1,7 @@
 name: Build SukiSU-Nova (GitHub)
 
 # 自包含的 GitHub-hosted 构建流程：
-# - 用同一份 fork 版本号重建 arm64 的内嵌 LKM、ksud 和 manager release APK
+# - 用同一份 fork 版本号重建 arm64 的内嵌 LKM、四 ABI ksud 和四 ABI manager release APK
 # - 内置 Zygisk / ksuinit 使用 .github/ci-assets 里的预构建包
 # - manager 构建不再跳过 KPM 工具/模块下载，产物保持与完整构建一致
 # - 产物以 workflow artifact 交付，不改 tag、不自动发 Release
@@ -149,7 +149,7 @@ jobs:
   build-android:
     needs: [version, build-lkm]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
       ANDROID_HOME: /usr/local/lib/android/sdk
@@ -209,10 +209,16 @@ jobs:
             "cmake;3.31.6" \
             "cmake;4.1.2"
 
-      - name: Set up Rust
+      - name: Set up Rust (stable targets)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+      - name: Install riscv64 nightly Rust toolchain
+        run: |
+          set -eux
+          rustup toolchain install nightly-2026-09-23 --profile minimal --component rust-src
+          rustup +nightly-2026-09-23 --version
 
       - name: Install native build dependencies
         run: |
@@ -296,15 +302,38 @@ jobs:
           PY
           rm -f manager/app/src/main/jniLibs/*/libduuoedsxfh.so
 
-      - name: Build ksud (arm64-v8a, API 26)
+      - name: Build ksud for all four ABIs
         run: |
           set -eux
           touch userspace/ksud/build.rs
-          cargo ndk -t arm64-v8a -P 26 build --release -p ksud
-          grep -aFq "$VERSION_CODE" target/aarch64-linux-android/release/ksud
           test -n "${KSUD_LIB:-}"
-          install -Dm755 target/aarch64-linux-android/release/ksud \
-            "manager/app/src/main/jniLibs/arm64-v8a/${KSUD_LIB}"
+          targets=(
+            "aarch64-linux-android 26 arm64-v8a"
+            "armv7-linux-androideabi 26 armeabi-v7a"
+            "x86_64-linux-android 26 x86_64"
+            "riscv64-linux-android 35 riscv64"
+          )
+          for spec in "${targets[@]}"; do
+            read -r triple api abi <<<"$spec"
+            echo "=== building ksud for ${triple} (API ${api} -> ${abi}) ==="
+            source .github/scripts/setup-rust-build.sh "$triple" "$api"
+            case "$triple" in
+              riscv64-*)
+                cargo +nightly-2026-09-23 build --config .github/riscv64-cargo.toml \
+                  -Z build-std=std,panic_abort --target "$triple" --release \
+                  --manifest-path ./userspace/ksud/Cargo.toml
+                ;;
+              *)
+                cargo build --target "$triple" --release \
+                  --manifest-path ./userspace/ksud/Cargo.toml
+                ;;
+            esac
+            ksud="target/${triple}/release/ksud"
+            test -x "$ksud"
+            grep -aFq "$VERSION_CODE" "$ksud"
+            install -Dm755 "$ksud" "manager/app/src/main/jniLibs/${abi}/${KSUD_LIB}"
+          done
+          find manager/app/src/main/jniLibs -maxdepth 2 -type f -printf '%P %s\n' | sort
 
       - name: Prepare signing config
         env:
@@ -332,7 +361,7 @@ jobs:
             -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
             --console=plain
 
-      - name: Split and sign arm64 APK (v2-only)
+      - name: Split and sign all four ABI APKs (v2-only)
         env:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -343,55 +372,85 @@ jobs:
           test -n "$apk"
           mkdir -p dist
           python3 split_apk_by_arch.py \
-            -i "$apk" -a arm64-v8a -o dist \
+            -i "$apk" \
+            -a arm64-v8a -a armeabi-v7a -a x86_64 -a riscv64 \
+            -o dist \
             -K manager/key.jks -A "$KEY_ALIAS" \
             -P "$KEYSTORE_PASSWORD" -S "$KEY_PASSWORD"
-          apk="$(find dist -maxdepth 1 -name '*-arm64-v8a-release.apk' | head -n 1)"
-          test -n "$apk"
           # Gradle/AGP strips packaged jniLibs; publish the exact ksud that is
-          # embedded in the APK so the standalone asset and APK stay identical.
-          unzip -p "$apk" "lib/arm64-v8a/${KSUD_LIB}" > dist/ksud-aarch64-linux-android
-          chmod +x dist/ksud-aarch64-linux-android
-          grep -aFq "$VERSION_CODE" dist/ksud-aarch64-linux-android
+          # embedded in each APK so the standalone asset and APK stay identical.
+          declare -A ksud_names=(
+            [arm64-v8a]=ksud-aarch64-linux-android
+            [armeabi-v7a]=ksud-armv7-linux-androideabi
+            [x86_64]=ksud-x86_64-linux-android
+            [riscv64]=ksud-riscv64-linux-android
+          )
+          for abi in arm64-v8a armeabi-v7a x86_64 riscv64; do
+            apk="$(find dist -maxdepth 1 -name "*-${abi}-release.apk" | head -n 1)"
+            test -n "$apk"
+            out="dist/${ksud_names[$abi]}"
+            unzip -p "$apk" "lib/${abi}/${KSUD_LIB}" > "$out"
+            chmod +x "$out"
+            test -s "$out"
+            grep -aFq "$VERSION_CODE" "$out"
+          done
           ls -lh dist
 
       - name: Verify APK signature and version
         run: |
           set -eux
-          apk="$(find dist -maxdepth 1 -name '*-arm64-v8a-release.apk' | head -n 1)"
           bt="$ANDROID_SDK_ROOT/build-tools/37.0.0"
-          badging="$("$bt/aapt2" dump badging "$apk")"
-          echo "$badging" | head -n 5
-          echo "$badging" | grep -Fq "versionCode='${VERSION_CODE}'"
-          "$bt/apksigner" verify --print-certs --verbose "$apk" | tee apk-verify.txt
-          grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true" apk-verify.txt
-          grep -Fq "Verified using v3 scheme (APK Signature Scheme v3): false" apk-verify.txt
-          grep -Fq "Verified using v4 scheme (APK Signature Scheme v4): false" apk-verify.txt
-          grep -Fq "certificate SHA-256 digest: e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" apk-verify.txt
+          declare -A ksud_names=(
+            [arm64-v8a]=ksud-aarch64-linux-android
+            [armeabi-v7a]=ksud-armv7-linux-androideabi
+            [x86_64]=ksud-x86_64-linux-android
+            [riscv64]=ksud-riscv64-linux-android
+          )
+          declare -A expected_so_count=(
+            [arm64-v8a]=4
+            [armeabi-v7a]=3
+            [x86_64]=3
+            [riscv64]=3
+          )
           test -n "${KSUD_LIB:-}"
           test -n "${CORE_LIB:-}"
-          unzip -l "$apk" | grep -E "lib/arm64-v8a/.*\.so"
-          ! unzip -l "$apk" | grep -Fq "lib/arm64-v8a/libduuoedsxfh.so"
-          ! unzip -l "$apk" | grep -Fq "lib/arm64-v8a/libgvcjmoqaexw.so"
-          test "$(unzip -l "$apk" | awk '/lib\/arm64-v8a\/.*\.so$/ {n++} END{print n+0}')" -eq 4
-          embedded_sha="$(unzip -p "$apk" "lib/arm64-v8a/${KSUD_LIB}" | sha256sum | cut -d' ' -f1)"
-          test "$embedded_sha" = "$(sha256sum dist/ksud-aarch64-linux-android | cut -d' ' -f1)"
-          sha256sum "$apk" dist/ksud-aarch64-linux-android
           {
             echo "### Build artifacts"
             echo "| File | SHA-256 |"
             echo "|---|---|"
-            for f in "$apk" dist/ksud-aarch64-linux-android; do
-              echo "| $(basename "$f") | $(sha256sum "$f" | cut -d' ' -f1) |"
-            done
           } >> "$GITHUB_STEP_SUMMARY"
+          for abi in arm64-v8a armeabi-v7a x86_64 riscv64; do
+            apk="$(find dist -maxdepth 1 -name "*-${abi}-release.apk" | head -n 1)"
+            test -n "$apk"
+            echo "=== verifying ${apk} ==="
+            badging="$("$bt/aapt2" dump badging "$apk")"
+            echo "$badging" | head -n 5
+            echo "$badging" | grep -Fq "versionCode='${VERSION_CODE}'"
+            "$bt/apksigner" verify --print-certs --verbose "$apk" > "apk-verify-${abi}.txt"
+            grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true" "apk-verify-${abi}.txt"
+            grep -Fq "Verified using v3 scheme (APK Signature Scheme v3): false" "apk-verify-${abi}.txt"
+            grep -Fq "Verified using v4 scheme (APK Signature Scheme v4): false" "apk-verify-${abi}.txt"
+            grep -Fq "certificate SHA-256 digest: e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" "apk-verify-${abi}.txt"
+            libs="$(unzip -l "$apk" | awk '/ lib\// {print $4}')"
+            echo "$libs"
+            test "$(echo "$libs" | awk -F/ '{print $2}' | sort -u)" = "$abi"
+            ! echo "$libs" | grep -Fq "libduuoedsxfh.so"
+            ! echo "$libs" | grep -Fq "libgvcjmoqaexw.so"
+            test "$(echo "$libs" | awk "/lib\\/${abi}\\/.*\\.so$/ {n++} END{print n+0}")" -eq "${expected_so_count[$abi]}"
+            embedded_sha="$(unzip -p "$apk" "lib/${abi}/${KSUD_LIB}" | sha256sum | cut -d' ' -f1)"
+            test "$embedded_sha" = "$(sha256sum "dist/${ksud_names[$abi]}" | cut -d' ' -f1)"
+            for f in "$apk" "dist/${ksud_names[$abi]}"; do
+              echo "| $(basename "$f") | $(sha256sum "$f" | cut -d' ' -f1) |" >> "$GITHUB_STEP_SUMMARY"
+            done
+          done
+          sha256sum dist/*.apk dist/ksud-*
 
-      - name: Upload arm64 APK and ksud
+      - name: Upload all ABI APKs and ksud
         uses: actions/upload-artifact@v4
         with:
-          name: SukiSU-Nova-arm64-${{ github.run_number }}
+          name: SukiSU-Nova-${{ github.run_number }}
           path: |
             dist/*.apk
-            dist/ksud-aarch64-linux-android
+            dist/ksud-*
           if-no-files-found: error
           retention-days: 14
