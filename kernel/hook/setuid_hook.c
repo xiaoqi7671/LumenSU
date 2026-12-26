@@ -59,7 +59,7 @@ void __init ksu_setuid_hook_init(void)
     ksu_mount_hide_init();
 }
 
-int __exit ksu_setuid_hook_exit(void)
+int ksu_setuid_hook_exit(void)
 {
     pr_info("ksu_core_exit\n");
     ksu_kernel_umount_exit();
