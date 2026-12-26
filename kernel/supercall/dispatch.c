@@ -34,7 +34,7 @@
 #include "extension/extension.h"
 #include "extension/umount_paths.h"
 #include "extension/version_spoof.h"
-#include "lifecycle.h"
+#include "core/lifecycle.h"
 
 static int do_grant_root(void __user *arg)
 {
