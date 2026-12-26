@@ -14,6 +14,7 @@
 #include "ss/services.h"
 #include "linux/lsm_audit.h" // IWYU pragma: keep
 #include "xfrm.h"
+#include "feature/selinux_hide.h"
 
 struct selinux_policy *backup_sepolicy;
 
@@ -540,6 +541,8 @@ out_unlock:
     mutex_unlock(&selinux_state.policy_mutex);
 out_free:
     kvfree(payload);
+    if (ret >= 0)
+        ksu_selinux_hide_refresh_rules();
 
     return ret;
 }
