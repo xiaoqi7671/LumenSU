@@ -1,3 +1,8 @@
+> [!WARNING]
+> **SELinux 隐藏说明 / SELinux hiding notice:** LumenSU 当前的 SELinux 隐藏为自行实现，基于 [`wqhlgr/ksu-selinux-filter`](https://github.com/wqhlgr/ksu-selinux-filter) 的思路在 `kernelsu.ko` 内重新实现，并非上游官方功能，可能存在兼容性问题。如果在不同内核版本、ROM 或系统环境上遇到兼容性问题，请直接在本仓库提交 issue：<https://github.com/xiaoqi7671/LumenSU/issues>
+>
+> The current SELinux hiding in LumenSU is LumenSU's own in-kernel reimplementation inspired by [`wqhlgr/ksu-selinux-filter`](https://github.com/wqhlgr/ksu-selinux-filter), not an official upstream feature. Compatibility issues may exist. If you run into one on a specific kernel version, ROM, or system environment, please open an issue in this repository: <https://github.com/xiaoqi7671/LumenSU/issues>
+
 <div align="center">
   <h1>LumenSU</h1>
   <p>Independent fork of <a href="https://github.com/SukiSU-Nova/SukiSU-Nova">SukiSU-Nova</a> focused on fixing small overlooked issues and shipping fixes faster.</p>

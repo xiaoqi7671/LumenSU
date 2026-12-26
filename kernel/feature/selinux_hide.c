@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 /*
- * LumenSU built-in SELinux hiding (method B, 5.10 GKI).
+ * LumenSU built-in SELinux hiding (method B, GKI 5.10–6.18).
  *
  * The policy diff is computed in-kernel: the stock policy backup saved by
  * KernelSU rules is compared against the live policy whenever the feature is
@@ -37,8 +37,6 @@
 #include "arch.h"
 #include "klog.h" // IWYU pragma: keep
 #include "policy/feature.h"
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
 
 extern struct selinux_policy *backup_sepolicy;
 
@@ -818,12 +816,3 @@ void __exit ksu_selinux_hide_exit(void)
         __free_page(page);
     }
 }
-
-#else /* LINUX_VERSION_CODE >= 5.15: keep the previous implementation for now */
-#include "selinux_hide_legacy.inc"
-
-void ksu_selinux_hide_refresh_rules(void)
-{
-}
-
-#endif
