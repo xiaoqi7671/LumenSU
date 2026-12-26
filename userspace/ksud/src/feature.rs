@@ -32,6 +32,31 @@ fn set_kernel_feature(feature_id: FeatureId, value: u64) -> Result<()> {
     Ok(())
 }
 
+/// Turn `kernel_umount` off and persist it when built-in Zygisk takes over module
+/// unmounting.  Built-in Zygisk's daemon repeats this at startup, but doing it here
+/// makes the state consistent before the daemon starts and keeps a stale config from
+/// turning it back on at the next boot.
+pub fn disable_kernel_umount_for_builtin_zygisk() {
+    let id = FeatureId::KernelUmount;
+    if crate::ksucalls::get_feature(id as u32).is_ok_and(|state| state.forced) {
+        log::warn!("built-in zygisk: kernel_umount is forced by boot config; cannot disable it");
+        return;
+    }
+    if let Err(e) = set_kernel_feature(id, 0) {
+        log::warn!("built-in zygisk: failed to disable kernel_umount: {e:#}");
+        return;
+    }
+    match load_binary_config() {
+        Ok(mut features) => {
+            features.insert(id as u32, 0);
+            if let Err(e) = save_binary_config(&features) {
+                log::warn!("built-in zygisk: failed to persist kernel_umount=0: {e:#}");
+            }
+        }
+        Err(e) => log::warn!("built-in zygisk: failed to load feature config: {e:#}"),
+    }
+}
+
 fn is_forced(id: u32) -> bool {
     crate::ksucalls::get_feature(id).is_ok_and(|state| state.forced)
 }
@@ -218,6 +243,15 @@ pub fn set_feature(id: &str, value: u64) -> Result<()> {
         );
     }
 
+    if feature_id == FeatureId::KernelUmount
+        && value != 0
+        && crate::builtin_zygisk::is_enabled()
+    {
+        bail!(
+            "Feature 'kernel_umount' is managed by built-in Zygisk and cannot be enabled while built-in Zygisk is on."
+        );
+    }
+
     // Check if this feature is managed by any module
     if let Ok(managed_features_map) = crate::module::get_managed_features() {
         // Find which modules manage this feature
@@ -366,6 +400,11 @@ pub fn check_feature(id: &str) -> Result<()> {
         return Ok(());
     }
 
+    if feature_id == FeatureId::KernelUmount && crate::builtin_zygisk::is_enabled() {
+        println!("managed");
+        return Ok(());
+    }
+
     // Check if this feature is managed by any module
     let managed_features_map = crate::module::get_managed_features().unwrap_or_default();
     let is_managed = managed_features_map
@@ -453,6 +492,19 @@ pub fn init_features() -> Result<()> {
         log::warn!(
             "Failed to get managed features from modules, continuing with normal initialization"
         );
+    }
+
+    // Built-in Zygisk unmounts modules itself. Force kernel_umount off on every boot
+    // while it is enabled, even when an older saved config still has it on.
+    if crate::builtin_zygisk::is_enabled()
+        && !crate::ksucalls::get_feature(FeatureId::KernelUmount as u32)
+            .is_ok_and(|state| state.forced)
+    {
+        let id = FeatureId::KernelUmount as u32;
+        if features.get(&id) != Some(&0) {
+            log::info!("built-in Zygisk enabled: forcing kernel_umount=0");
+        }
+        features.insert(id, 0);
     }
 
     if features.is_empty() {

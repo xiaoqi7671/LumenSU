@@ -203,8 +203,9 @@ class SettingsViewModel(
                 else -> 0
             }
 
+            val builtinZygisk = repo.builtinZygisk
             val kernelUmountStatus = repo.getKernelUmountStatus()
-            val isKernelUmountEnabled = repo.isKernelUmountEnabled()
+            val isKernelUmountEnabled = if (builtinZygisk) false else repo.isKernelUmountEnabled()
             val selinuxHideStatus = repo.getSelinuxHideStatus()
             val isSelinuxHideEnabled = repo.isSelinuxHideEnabled()
             val avcSpoofStatus = repo.getAvcSpoofStatus()
@@ -233,7 +234,6 @@ class SettingsViewModel(
             val uiMode = repo.uiMode
             val appLanguage = repo.appLanguage
             val autoJailbreak = repo.autoJailbreak
-            val builtinZygisk = repo.builtinZygisk
             val useSoftReboot = repo.useSoftReboot
             val useSoftRebootPidReset = repo.useSoftRebootPidReset
             val softRebootPidResetSupported = repo.isSoftRebootPidResetSupported()
@@ -3549,10 +3549,13 @@ homePillScale = repo.homePillScale,
     }
 
     fun setKernelUmountEnabled(enabled: Boolean) {
+        if (enabled && _uiState.value.builtinZygisk) return
         viewModelScope.launch(Dispatchers.IO) {
             if (repo.setKernelUmountEnabled(enabled)) {
                 repo.execKsudFeatureSave()
-                _uiState.update { it.copy(isKernelUmountEnabled = enabled) }
+                _uiState.update {
+                    it.copy(isKernelUmountEnabled = if (it.builtinZygisk) false else enabled)
+                }
             }
         }
     }
@@ -3616,13 +3619,22 @@ homePillScale = repo.homePillScale,
         // Flip the switch and let ksud do the handover in the background: waiting on the
         // zygote here only made the settings page hang, and a soft restart is what makes
         // the result take effect anyway.
+        // Built-in Zygisk owns module unmounting, so kernel_umount stays off and the
+        // settings row is locked while it is on.
         _uiState.update {
-            it.copy(builtinZygisk = enabled, builtinZygiskProblem = "pending")
+            it.copy(
+                builtinZygisk = enabled,
+                builtinZygiskProblem = "pending",
+                isKernelUmountEnabled = if (enabled) false else it.isKernelUmountEnabled
+            )
         }
         viewModelScope.launch(Dispatchers.IO) {
             repo.builtinZygisk = enabled
             val applied = repo.builtinZygisk
-            _uiState.update { it.copy(builtinZygisk = applied) }
+            val kernelUmountEnabled = if (applied) false else repo.isKernelUmountEnabled()
+            _uiState.update {
+                it.copy(builtinZygisk = applied, isKernelUmountEnabled = kernelUmountEnabled)
+            }
         }
     }
 

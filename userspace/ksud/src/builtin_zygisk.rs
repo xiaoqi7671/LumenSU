@@ -64,6 +64,9 @@ pub fn is_enabled() -> bool {
 
 pub fn enable() -> Result<()> {
     ensure_file_exists(BUILTIN_ZYGISK_FLAG)?;
+    // Zygisk unmounts modules itself; turn the in-kernel implementation off before
+    // the daemon starts so the two cannot race.
+    crate::feature::disable_kernel_umount_for_builtin_zygisk();
     info!("Built-in Zygisk has been enabled");
     Ok(())
 }

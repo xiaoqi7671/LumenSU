@@ -696,7 +696,10 @@ class SettingsRepositoryImpl : SettingsRepository {
 
     override fun isKernelUmountEnabled(): Boolean = Natives.isKernelUmountEnabled()
 
-    override fun setKernelUmountEnabled(enabled: Boolean): Boolean = Natives.setKernelUmountEnabled(enabled)
+    override fun setKernelUmountEnabled(enabled: Boolean): Boolean {
+        if (enabled && builtinZygisk) return false
+        return Natives.setKernelUmountEnabled(enabled)
+    }
 
     override suspend fun getSelinuxHideStatus(): String = getFeatureStatus("selinux_hide")
 

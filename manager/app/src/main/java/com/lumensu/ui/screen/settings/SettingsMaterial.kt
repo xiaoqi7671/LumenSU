@@ -331,7 +331,9 @@ fun SettingPagerMaterial(
                             )
                         },
                         {
-                            val umountSummary = when (uiState.kernelUmountStatus) {
+                            val umountSummary = if (uiState.builtinZygisk) {
+                                stringResource(id = R.string.settings_kernel_umount_builtin_zygisk_summary)
+                            } else when (uiState.kernelUmountStatus) {
                                 "unsupported" -> stringResource(id = R.string.feature_status_unsupported_summary)
                                 "managed" -> stringResource(id = R.string.feature_status_managed_summary)
                                 "forced" -> stringResource(id = R.string.feature_status_forced_summary)
@@ -341,8 +343,8 @@ fun SettingPagerMaterial(
                                 icon = Icons.Filled.LayersClear,
                                 title = customText(CustomTextKey.SETTING_KERNEL_UMOUNT),
                                 summary = umountSummary,
-                                enabled = uiState.kernelUmountStatus == "supported",
-                                checked = uiState.isKernelUmountEnabled,
+                                enabled = !uiState.builtinZygisk && uiState.kernelUmountStatus == "supported",
+                                checked = !uiState.builtinZygisk && uiState.isKernelUmountEnabled,
                                 onCheckedChange = actions.onSetKernelUmountEnabled
                             )
                         },
