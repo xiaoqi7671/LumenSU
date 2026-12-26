@@ -37,7 +37,7 @@ jobs:
       - name: Shell scripts syntax
         run: |
           set -eux
-          find .github/scripts -name '*.sh' -print0 | xargs -0 -r -n1 sh -n
+          find .github/scripts -name '*.sh' -print0 | xargs -0 -r -n1 bash -n
       - name: Whitespace check
         run: git diff --check HEAD~1 HEAD
 

@@ -216,7 +216,7 @@ static void __init init_tp_probes(void)
     for (i = 0; i < TP_PROBE_COUNT; i++) {
         struct kretprobe *rp = &tp_probes[i];
 
-        rp->entry_handler = (kretprobe_entry_handler_t)ksu_permanent_gate_code(tp_begin_gate);
+        rp->entry_handler = (kretprobe_handler_t)ksu_permanent_gate_code(tp_begin_gate);
         rp->handler = (kretprobe_handler_t)ksu_permanent_gate_code(tp_end_gate);
         ret = register_kretprobe(rp);
         if (ret) {

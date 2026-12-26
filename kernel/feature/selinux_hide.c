@@ -772,7 +772,7 @@ static int sh_register_probes(void)
                                            &sh_access_ret_gate);
     if (ret)
         goto fail;
-    sh_access_rp.entry_handler = (kretprobe_entry_handler_t)ksu_permanent_gate_code(sh_access_entry_gate);
+    sh_access_rp.entry_handler = (kretprobe_handler_t)ksu_permanent_gate_code(sh_access_entry_gate);
     sh_access_rp.handler = (kretprobe_handler_t)ksu_permanent_gate_code(sh_access_ret_gate);
     ret = register_kretprobe(&sh_access_rp);
     if (ret) {
@@ -789,7 +789,7 @@ static int sh_register_probes(void)
                                            &sh_status_ret_gate);
     if (ret)
         goto fail;
-    sh_status_rp.entry_handler = (kretprobe_entry_handler_t)ksu_permanent_gate_code(sh_status_entry_gate);
+    sh_status_rp.entry_handler = (kretprobe_handler_t)ksu_permanent_gate_code(sh_status_entry_gate);
     sh_status_rp.handler = (kretprobe_handler_t)ksu_permanent_gate_code(sh_status_ret_gate);
     ret = register_kretprobe(&sh_status_rp);
     if (ret) {
