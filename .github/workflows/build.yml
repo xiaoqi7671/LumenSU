@@ -67,7 +67,7 @@ jobs:
           echo "$boundary" > "$(git rev-parse --git-dir)/shallow"
           commit_count="$(git rev-list --count HEAD)"
           test "$commit_count" -lt 1000
-          version_code=$((30000 + commit_count + 996))
+          version_code=$((40000 + commit_count + 996))
           echo "commit count: $commit_count"
           echo "describe: $(git describe --tags --always)"
           echo "version_code: $version_code"
@@ -179,7 +179,7 @@ jobs:
           git cat-file -e "$boundary^{commit}"
           echo "$boundary" > "$(git rev-parse --git-dir)/shallow"
           commit_count="$(git rev-list --count HEAD)"
-          actual=$((30000 + commit_count + 996))
+          actual=$((40000 + commit_count + 996))
           test "$actual" = "$VERSION_CODE"
           echo "commit count: $commit_count"
           echo "describe: $(git describe --tags --always)"
