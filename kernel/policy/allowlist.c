@@ -40,6 +40,8 @@
 static struct root_profile default_root_profile;
 // This means that we will umount modules by default!
 static struct non_root_profile default_non_root_profile = { .umount_modules = true };
+static struct ksu_permanent_gate *ksu_allowlist_tw_gate;
+static bool ksu_allowlist_subsystem_registered;
 
 static void __init init_default_profiles()
 {
