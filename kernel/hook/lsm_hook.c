@@ -450,12 +450,13 @@ int ksu_register_lsm_hook(struct ksu_lsm_hook *hook)
     return ksu_lsm_hook(hook);
 }
 
-void ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook)
+int ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook)
 {
     int ret = ksu_lsm_unhook(hook);
 
     if (ret)
         pr_err("lsm_hook: unregister %s failed: %d\n", hook->head_name ?: "unknown", ret);
+    return ret;
 }
 
 void __init ksu_lsm_hook_init(void)

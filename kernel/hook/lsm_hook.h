@@ -69,7 +69,8 @@ int ksu_lsm_unhook(struct ksu_lsm_hook *hook);
 int ksu_register_lsm_hook(struct ksu_lsm_hook *hook);
 
 // Undo ksu_register_lsm_hook() and restore the original BPF LSM handler.
-void ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook);
+// Returns 0 on success; a failed restore keeps the hook tracked for retry.
+int ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook);
 
 // --- Global lifecycle for tracked hooks ---
 // Initialize the internal tracking state used by hook/unhook and
