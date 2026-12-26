@@ -258,7 +258,8 @@
     <string name="settings_sucompat_summary">允许通过 /system/bin/su 获取 Root 权限</string>
     <string name="settings_kernel_umount">卸载模块（内核级）</string>
     <string name="settings_kernel_umount_summary">在内核给需要的应用卸载模块</string>
-    <string name="settings_kernel_umount_builtin_zygisk_summary">内置 Zygisk 已接管模块卸载，开启期间此项保持关闭且不可修改</string>
+    <string name="settings_kernel_umount_builtin_zygisk_summary">内置 Zygisk 已接管模块卸载，开启期间此项锁定不可修改</string>
+    <string name="settings_kernel_umount_builtin_zygisk_conflict_summary">内置 Zygisk 需要关闭内核卸载，但引导配置强制开启了 kernel_umount</string>
     <string name="module_install_prompt_with_name">将安装以下模块：%1$s</string>
     <string name="confirm">确认</string>
     <string name="processing">处理中…</string>

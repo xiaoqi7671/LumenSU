@@ -205,7 +205,7 @@ class SettingsViewModel(
 
             val builtinZygisk = repo.builtinZygisk
             val kernelUmountStatus = repo.getKernelUmountStatus()
-            val isKernelUmountEnabled = if (builtinZygisk) false else repo.isKernelUmountEnabled()
+            val isKernelUmountEnabled = repo.isKernelUmountEnabled()
             val selinuxHideStatus = repo.getSelinuxHideStatus()
             val isSelinuxHideEnabled = repo.isSelinuxHideEnabled()
             val avcSpoofStatus = repo.getAvcSpoofStatus()
@@ -3553,9 +3553,7 @@ homePillScale = repo.homePillScale,
         viewModelScope.launch(Dispatchers.IO) {
             if (repo.setKernelUmountEnabled(enabled)) {
                 repo.execKsudFeatureSave()
-                _uiState.update {
-                    it.copy(isKernelUmountEnabled = if (it.builtinZygisk) false else enabled)
-                }
+                _uiState.update { it.copy(isKernelUmountEnabled = enabled) }
             }
         }
     }
@@ -3622,16 +3620,15 @@ homePillScale = repo.homePillScale,
         // Built-in Zygisk owns module unmounting, so kernel_umount stays off and the
         // settings row is locked while it is on.
         _uiState.update {
-            it.copy(
-                builtinZygisk = enabled,
-                builtinZygiskProblem = "pending",
-                isKernelUmountEnabled = if (enabled) false else it.isKernelUmountEnabled
-            )
+            it.copy(builtinZygisk = enabled, builtinZygiskProblem = "pending")
         }
         viewModelScope.launch(Dispatchers.IO) {
             repo.builtinZygisk = enabled
             val applied = repo.builtinZygisk
-            val kernelUmountEnabled = if (applied) false else repo.isKernelUmountEnabled()
+            // Keep the real kernel state: boot config may force kernel_umount on even
+            // though built-in Zygisk tried to disable it.  The row stays locked by
+            // builtinZygisk and the summary explains the conflict.
+            val kernelUmountEnabled = repo.isKernelUmountEnabled()
             _uiState.update {
                 it.copy(builtinZygisk = applied, isKernelUmountEnabled = kernelUmountEnabled)
             }
