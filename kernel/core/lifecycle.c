@@ -222,6 +222,13 @@ int ksu_lifecycle_register(const struct ksu_subsystem *subsystem)
         ret = -EINVAL;
     } else if (!ksu_initialized) {
         ret = -ENODEV;
+    } else if (ksu_global_state == KSU_LIFECYCLE_QUIESCED ||
+               ksu_global_state == KSU_LIFECYCLE_RELEASING) {
+        /* Subsystem registration after quiesce/release is forbidden: any
+         * newly published entry would have no remaining quiesce phase. */
+        pr_emerg("lifecycle: refusing registration for %s after quiesce (state %u)\n",
+                 name, ksu_global_state);
+        ret = -ESHUTDOWN;
     } else if (ksu_global_state != KSU_LIFECYCLE_RUNNING) {
         ret = -EBUSY;
     } else if (ksu_subsystem_count >= KSU_MAX_SUBSYSTEMS) {
@@ -265,17 +272,11 @@ int ksu_lifecycle_prepare_unload(struct ksu_lifecycle_status *status)
         return -ENODEV;
     }
 
-    if (ksu_global_state == KSU_LIFECYCLE_QUIESCED || ksu_global_state == KSU_LIFECYCLE_RELEASING) {
-        ksu_fill_status_locked(status);
-        mutex_unlock(&ksu_lifecycle_mutex);
-        mutex_unlock(&ksu_lifecycle_txn_mutex);
-        return 0;
-    }
-
     /*
-     * An incomplete registration graph is permanently unquiesceable.  This
-     * check runs before any callback or state change that could drop the
-     * long-term module reference.
+     * Sticky registration failure takes precedence over the already-QUIESCED
+     * fast path.  A post-quiesce registration attempt can set that sticky bit;
+     * it must never be masked by returning success just because an earlier
+     * attempt reached QUIESCED.
      */
     if (ksu_registration_failed) {
         ret = ksu_registration_error ? ksu_registration_error : -EOPNOTSUPP;
@@ -284,10 +285,31 @@ int ksu_lifecycle_prepare_unload(struct ksu_lifecycle_status *status)
         ksu_last_error = ret;
         pr_emerg("lifecycle: refusing unload: registration failed for %s (%d)\n",
                  ksu_registration_failed_name ?: "<unknown>", ret);
+        if (!ksu_long_ref_held && ksu_initialized) {
+            /*
+             * A rejected post-quiesce registration means an entry may have
+             * been intended after the long-term reference was dropped.
+             * Re-acquire it when possible so ordinary rmmod cannot free the
+             * module while the sticky failure is unresolved.
+             */
+            if (try_module_get(THIS_MODULE)) {
+                ksu_long_ref_held = true;
+                pr_emerg("lifecycle: re-acquired long-term module reference after late sticky failure\n");
+            } else {
+                pr_emerg("lifecycle: failed to re-acquire long-term module reference after late sticky failure\n");
+            }
+        }
         ksu_fill_status_locked(status);
         mutex_unlock(&ksu_lifecycle_mutex);
         mutex_unlock(&ksu_lifecycle_txn_mutex);
         return ret;
+    }
+
+    if (ksu_global_state == KSU_LIFECYCLE_QUIESCED || ksu_global_state == KSU_LIFECYCLE_RELEASING) {
+        ksu_fill_status_locked(status);
+        mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
+        return 0;
     }
 
     /* Fail closed: with no registered quiesce providers we cannot prove any

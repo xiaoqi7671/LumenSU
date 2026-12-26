@@ -316,7 +316,7 @@ bool ksu_has_syscall_hook(int nr)
     return READ_ONCE(syscall_hooks[nr]) != NULL;
 }
 
-void __init ksu_syscall_hook_init(void)
+int __init ksu_syscall_hook_init(void)
 {
     int ni_slot, ret;
     syscall_fn_t orig;
@@ -328,12 +328,14 @@ void __init ksu_syscall_hook_init(void)
 
     ksu_syscall_table = (syscall_fn_t *)ksu_resolve_symbol_for_functable_hook("sys_call_table");
     pr_info("sys_call_table=0x%lx", (unsigned long)ksu_syscall_table);
-    if (!ksu_syscall_table)
-        return;
+    if (!ksu_syscall_table) {
+        pr_err("syscall_hook: sys_call_table unresolved\n");
+        return -ENOENT;
+    }
 
     if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
         pr_err("failed to find ni_syscall slot for dispatcher\n");
-        return;
+        return -ENOENT;
     }
 
     mutex_lock(&hooked_entries_lock);
@@ -342,19 +344,20 @@ void __init ksu_syscall_hook_init(void)
     if (ret) {
         mutex_unlock(&hooked_entries_lock);
         pr_err("syscall_hook: ni_slot original validation failed: %d\n", ret);
-        return;
+        return ret;
     }
     ret = ksu_add_syscall_hook_locked(ni_slot, (void *)ksu_syscall_dispatcher, true, NULL);
     if (ret) {
         mutex_unlock(&hooked_entries_lock);
         pr_err("syscall_hook: permanent dispatcher Gate install failed: %d\n", ret);
-        return;
+        return ret;
     }
     hooked_count++;
     mutex_unlock(&hooked_entries_lock);
 
     ksu_dispatcher_nr = ni_slot;
     pr_info("dispatcher installed at slot %d behind permanent Gate\n", ksu_dispatcher_nr);
+    return 0;
 }
 
 /*

@@ -231,7 +231,7 @@ bool ksu_has_syscall_hook(int nr)
     return READ_ONCE(syscall_hooks[nr]) != NULL;
 }
 
-void __init ksu_syscall_hook_init(void)
+int __init ksu_syscall_hook_init(void)
 {
     int ni_slot, ret;
 
@@ -241,22 +241,23 @@ void __init ksu_syscall_hook_init(void)
     pr_info("sys_call_table=0x%lx", (unsigned long)ksu_syscall_table);
 
     if (!ksu_syscall_table)
-        return;
+        return -ENOENT;
 
     // Find one ni_syscall slot for the dispatcher
     if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
         pr_err("failed to find ni_syscall slot for dispatcher\n");
-        return;
+        return -ENOENT;
     }
 
     ret = ksu_syscall_table_hook(ni_slot, ksu_syscall_dispatcher, NULL);
     if (ret) {
         pr_err("failed to install syscall dispatcher at slot %d: %d\n", ni_slot, ret);
         ksu_dispatcher_nr = -1;
-        return;
+        return ret;
     }
     ksu_dispatcher_nr = ni_slot;
     pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
+    return 0;
 }
 
 int __exit ksu_syscall_hook_exit(void)

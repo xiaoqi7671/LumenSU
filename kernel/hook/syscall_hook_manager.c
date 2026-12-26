@@ -394,7 +394,7 @@ static struct ksu_subsystem ksu_syscall_manager_subsystem = {
     .quiesce = ksu_syscall_hook_manager_quiesce,
 };
 
-void __init ksu_syscall_hook_manager_init(void)
+int __init ksu_syscall_hook_manager_init(void)
 {
     int ret;
 
@@ -420,13 +420,24 @@ void __init ksu_syscall_hook_manager_init(void)
     ksu_setuid_hook_init();
     if (ksu_lifecycle_registration_failed()) {
         pr_emerg("hook_manager: dependency registration failed; refusing syscall hooks\n");
-        return;
+        return -EAGAIN;
     }
 
     ret = ksu_lifecycle_register(&ksu_syscall_manager_subsystem);
     if (ret) {
         pr_emerg("hook_manager: lifecycle registration failed: %d; refusing hooks\n", ret);
-        return;
+        return ret;
+    }
+
+    /*
+     * Install the permanent dispatcher Gate only after the syscall lifecycle
+     * descriptor is registered.  A failure here must abort before any routing
+     * handler or tracepoint is published.
+     */
+    ret = ksu_syscall_hook_init();
+    if (ret) {
+        pr_emerg("hook_manager: syscall dispatcher init failed: %d; refusing hooks\n", ret);
+        return ret;
     }
 
     // Register syscall hooks via dispatcher
@@ -443,6 +454,7 @@ void __init ksu_syscall_hook_manager_init(void)
 #endif
 
     ksu_sucompat_init();
+    return 0;
 }
 
 int __exit ksu_syscall_hook_manager_exit(void)

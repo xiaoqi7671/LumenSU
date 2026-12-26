@@ -102,6 +102,34 @@ module_param(spoof_release, charp, 0);
 static char *spoof_version = NULL;
 module_param(spoof_version, charp, 0);
 
+static int ksu_abort_partial_init(int init_error)
+{
+    struct ksu_lifecycle_status rollback_status;
+    int rollback_ret = ksu_lifecycle_rollback_init(&rollback_status);
+
+    if (rollback_ret) {
+        /*
+         * The failed registration/dispatcher state is preserved and the
+         * long-term module reference is still held.  Returning success keeps
+         * the module resident (ordinary rmmod returns EBUSY) instead of
+         * letting the loader free a module that may still have live entries.
+         */
+        pr_emerg("lifecycle: rollback quiesce failed: %d; keeping module loaded fail-closed\n",
+                 rollback_ret);
+        return 0;
+    }
+    /*
+     * Every registered subsystem is quiesced and no unregistered subsystem
+     * published any hook before its registration.  Release private resources
+     * and let the loader unload a clean module.
+     */
+    ksu_lifecycle_release_all();
+    put_cred(ksu_cred);
+    ksu_cred = NULL;
+    ksu_lifecycle_abort_init();
+    return init_error ?: -EINVAL;
+}
+
 int __init kernelsu_init(void)
 {
     int ret;
@@ -168,8 +196,6 @@ int __init kernelsu_init(void)
         ksu_spoof_version(spoof_release, spoof_version);
     }
 
-    ksu_syscall_hook_init();
-
     ksu_feature_init();
     if (ksu_lifecycle_registration_failed())
         goto init_registration_failed;
@@ -216,7 +242,11 @@ int __init kernelsu_init(void)
         ksu_dynamic_manager_load();
 
         ksu_stop_ksud_execve_hook();
-        ksu_syscall_hook_manager_init();
+        ret = ksu_syscall_hook_manager_init();
+        if (ret) {
+            pr_emerg("lifecycle: syscall hook manager init failed: %d; aborting initialization\n", ret);
+            return ksu_abort_partial_init(ret);
+        }
         if (ksu_lifecycle_registration_failed())
             goto init_registration_failed;
 
@@ -245,7 +275,11 @@ int __init kernelsu_init(void)
         }
 
     } else {
-        ksu_syscall_hook_manager_init();
+        ret = ksu_syscall_hook_manager_init();
+        if (ret) {
+            pr_emerg("lifecycle: syscall hook manager init failed: %d; aborting initialization\n", ret);
+            return ksu_abort_partial_init(ret);
+        }
         if (ksu_lifecycle_registration_failed())
             goto init_registration_failed;
 
@@ -281,33 +315,7 @@ init_registration_failed:
     pr_emerg("lifecycle: registration failed for %s (%d); aborting initialization\n",
              ksu_lifecycle_registration_failed_name() ?: "<unknown>",
              ksu_lifecycle_registration_error());
-    {
-        struct ksu_lifecycle_status rollback_status;
-        int init_error = ksu_lifecycle_registration_error() ?: -EINVAL;
-        int rollback_ret = ksu_lifecycle_rollback_init(&rollback_status);
-
-        if (rollback_ret) {
-            /*
-             * The failed registration is sticky and the long-term module
-             * reference is still held.  Returning success keeps the module
-             * resident (and ordinary rmmod returns EBUSY) instead of letting
-             * the loader free a module that may still have published hooks.
-             */
-            pr_emerg("lifecycle: rollback quiesce failed: %d; keeping module loaded fail-closed\n",
-                     rollback_ret);
-            return 0;
-        }
-        /*
-         * Every registered subsystem is quiesced; no unregistered subsystem
-         * published any hook before its registration.  Release private
-         * resources and let the loader unload a clean module.
-         */
-        ksu_lifecycle_release_all();
-        put_cred(ksu_cred);
-        ksu_cred = NULL;
-        ksu_lifecycle_abort_init();
-        return init_error;
-    }
+    return ksu_abort_partial_init(ksu_lifecycle_registration_error() ?: -EINVAL);
 }
 
 void __exit kernelsu_exit(void)
