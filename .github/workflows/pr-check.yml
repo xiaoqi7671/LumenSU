@@ -1,0 +1,162 @@
+name: LumenSU PR Check
+
+# PR 只做编译/静态检查：不引用任何 secrets，不生成正式签名 APK。
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'userspace/**'
+      - 'manager/**'
+      - 'kernel/**'
+      - '.github/workflows/pr-check.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'split_apk_by_arch.py'
+      - 'repack_apk.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Python helpers syntax
+        run: |
+          set -eux
+          python3 -m py_compile split_apk_by_arch.py repack_apk.py
+      - name: Shell scripts syntax
+        run: |
+          set -eux
+          find .github/scripts -name '*.sh' -print0 | xargs -0 -r -n1 sh -n
+      - name: Whitespace check
+        run: git diff --check HEAD~1 HEAD
+
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Calculate fork version code
+        id: version
+        run: |
+          set -eux
+          boundary=a2bc43feb873c464fad372ef974b068ebad8574e
+          git cat-file -e "$boundary^{commit}"
+          echo "$boundary" > "$(git rev-parse --git-dir)/shallow"
+          commit_count="$(git rev-list --count HEAD)"
+          test "$commit_count" -lt 1000
+          version_code=$((40000 + commit_count + 996))
+          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
+
+  build-lkm:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kmi: android12-5.10
+            image: ghcr.io/ylarod/ddk-min:android12-5.10-20260828
+          - kmi: android13-5.10
+            image: ghcr.io/ylarod/ddk-min:android13-5.10-20260828
+          - kmi: android13-5.15
+            image: ghcr.io/ylarod/ddk-min:android13-5.15-20260828
+          - kmi: android14-5.15
+            image: ghcr.io/ylarod/ddk-min:android14-5.15-20260828
+          - kmi: android14-6.1
+            image: ghcr.io/ylarod/ddk-min:android14-6.1-20260828
+          - kmi: android15-6.6
+            image: ghcr.io/ylarod/ddk-min:android15-6.6-20260828
+          - kmi: android16-6.12
+            image: ghcr.io/ylarod/ddk-min:android16-6.12-20260828
+          - kmi: android17-6.18-kg5
+            image: ghcr.io/ylarod/ddk-min:android17-6.18-kg5-20261202
+          - kmi: android17-6.18-kg6
+            image: ghcr.io/ylarod/ddk-min:android17-6.18-kg6-20261202
+    container:
+      image: ${{ matrix.image }}
+      # PR 代码按不可信处理：不授予特权模式。DDK 编译若需要额外权限，
+      # 应改为显式挂载/能力而不是整容器 --privileged。
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build kernelsu.ko with fork version code
+        env:
+          KMI: ${{ matrix.kmi }}
+          KSU_VERSION_CODE: ${{ needs.version.outputs.version_code }}
+        run: |
+          set -eux
+          cd kernel
+          make CONFIG_KSU=m CONFIG_KPM=y CC=clang \
+            "KSU_VERSION=${KSU_VERSION_CODE}" \
+            "KSU_PACKAGE_NAME=com.lumensu" \
+            "KSU_EXPECTED_SIZE=0x311" \
+            "KSU_EXPECTED_HASH=e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" \
+            KSU_IS_PR_BUILD=1
+          out="${GITHUB_WORKSPACE}/out/lkm"
+          mkdir -p "$out"
+          cp kernelsu.ko "${out}/${KMI}_kernelsu.ko"
+          grep -aFq "welcome to KernelSU version ${KSU_VERSION_CODE}" "${out}/${KMI}_kernelsu.ko"
+          grep -aFq "com.lumensu" "${out}/${KMI}_kernelsu.ko"
+          grep -aFq "e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" "${out}/${KMI}_kernelsu.ko"
+
+  compile-manager:
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/30.0.16248370
+      VERSION_CODE: ${{ needs.version.outputs.version_code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK packages
+        run: |
+          set -eux
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+          fi
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --channel=3 --install \
+            "platforms;android-37.2" \
+            "build-tools;37.0.0" \
+            "ndk;30.0.16248370" \
+            "cmake;3.31.6" \
+            "cmake;4.1.2"
+      - name: Compile manager Kotlin (PR build, unsigned)
+        working-directory: manager
+        run: |
+          set -eux
+          chmod +x gradlew
+          ./gradlew :app:compileReleaseKotlin --no-daemon --max-workers=2 \
+            -PIS_PR_BUILD=true \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
+            --console=plain
