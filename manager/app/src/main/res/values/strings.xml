@@ -272,6 +272,8 @@
     <string name="settings_sucompat_summary">Allow Root access via /system/bin/su, in new processes</string>
     <string name="settings_kernel_umount">Kernel umount</string>
     <string name="settings_kernel_umount_summary">Unmount modules from kernel in App Profile</string>
+    <string name="settings_kernel_umount_builtin_zygisk_summary">Handled by built-in Zygisk; locked while Zygisk is enabled</string>
+    <string name="settings_kernel_umount_builtin_zygisk_conflict_summary">Built-in Zygisk needs kernel_umount off, but boot config currently forces it on</string>
     <string name="settings_selinux_hide">Hide SELinux modification</string>
     <string name="settings_selinux_hide_summary">Prevent applications from detecting SELinux modifications</string>
     <string name="settings_selinux_hide_reboot_required">Reboot to take effect</string>

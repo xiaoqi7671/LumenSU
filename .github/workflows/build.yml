@@ -5,6 +5,8 @@ name: Build LumenSU (GitHub)
 # - 内置 Zygisk / ksuinit 使用 .github/ci-assets 里的预构建包
 # - manager 构建不再跳过 KPM 工具/模块下载，产物保持与完整构建一致
 # - 产物以 workflow artifact 交付，不改 tag、不自动发 Release
+# - 本工作流只用于受信任分支/手动发布构建；PR 编译检查在 pr-check.yml，
+#   不接触正式签名凭据。build-android 使用 release-signing Environment。
 
 on:
   workflow_dispatch:
@@ -25,15 +27,6 @@ on:
       - 'Cargo.lock'
       - 'repack_apk.py'
       - 'split_apk_by_arch.py'
-  pull_request:
-    branches: [ main ]
-    paths:
-      - 'userspace/**'
-      - 'manager/**'
-      - 'kernel/**'
-      - '.github/workflows/build.yml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
 
 permissions:
   contents: read
@@ -126,9 +119,6 @@ jobs:
           if [ -n "$build_ref" ] && [ "$build_ref" != HEAD ]; then
             set -- "$@" "KSU_BUILD_REF=${build_ref}"
           fi
-          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
-            set -- "$@" "KSU_IS_PR_BUILD=1"
-          fi
           make "$@"
           out="${GITHUB_WORKSPACE}/out/lkm"
           mkdir -p "$out"
@@ -149,6 +139,11 @@ jobs:
 
   build-android:
     needs: [version, build-lkm]
+    # Trusted/release build only (push to main or manual workflow_dispatch).
+    # Configure this GitHub Environment with required reviewers and a deployment
+    # branch rule limited to main, and store the four signing secrets as
+    # environment secrets there.
+    environment: release-signing
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:

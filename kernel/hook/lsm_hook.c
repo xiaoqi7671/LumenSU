@@ -9,6 +9,7 @@
 
 #include "infra/symbol_resolver.h"
 #include "hook/lsm_hook.h"
+#include "core/lifecycle.h"
 #include "hook/patch_memory.h"
 #include "klog.h" // IWYU pragma: keep
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -21,6 +22,7 @@ struct ksu_lsm_hook_entry {
 static DEFINE_MUTEX(ksu_lsm_hook_lock);
 static struct ksu_lsm_hook_entry ksu_lsm_hook_entries[16];
 static int ksu_lsm_hook_count;
+static bool ksu_lsm_quiescing;
 
 static bool ksu_lsm_hook_is_tracked(struct ksu_lsm_hook *hook)
 {
@@ -112,6 +114,13 @@ int ksu_lsm_hook(struct ksu_lsm_hook *hook)
         return -EINVAL;
 
     mutex_lock(&ksu_lsm_hook_lock);
+
+    if (ksu_lsm_quiescing) {
+        pr_err("lsm_hook: refusing new hook %s while quiescing\n",
+               hook->head_name ?: "unknown");
+        ret = -ESHUTDOWN;
+        goto out_unlock;
+    }
 
     if (hook->entry) {
         ret = -EALREADY;
@@ -393,9 +402,10 @@ out_unlock:
     return ret;
 }
 
-void ksu_lsm_unhook(struct ksu_lsm_hook *hook)
+int ksu_lsm_unhook(struct ksu_lsm_hook *hook)
 {
     void **slot;
+    int ret = 0;
     mutex_lock(&ksu_lsm_hook_lock);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -404,7 +414,7 @@ void ksu_lsm_unhook(struct ksu_lsm_hook *hook)
     if (!hook->entry) {
 #endif
         mutex_unlock(&ksu_lsm_hook_lock);
-        return;
+        return 0;
     }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -421,7 +431,7 @@ void ksu_lsm_unhook(struct ksu_lsm_hook *hook)
     if (ksu_lsm_hook_patch_slot(slot, hook->original)) {
         pr_err("lsm_hook: failed to restore %s\n", hook->head_name ?: "unknown");
         mutex_unlock(&ksu_lsm_hook_lock);
-        return;
+        return -EIO;
     }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -429,7 +439,7 @@ void ksu_lsm_unhook(struct ksu_lsm_hook *hook)
         if (ksu_lsm_hook_patch_slot(slot, hook->replacement))
             pr_err("lsm_hook: failed to reapply %s after static call restore failure\n", hook->head_name ?: "unknown");
         mutex_unlock(&ksu_lsm_hook_lock);
-        return;
+        return -EIO;
     }
 #endif
 
@@ -441,6 +451,7 @@ void ksu_lsm_unhook(struct ksu_lsm_hook *hook)
     hook->scall = NULL;
 #endif
     mutex_unlock(&ksu_lsm_hook_lock);
+    return ret;
 }
 
 int ksu_register_lsm_hook(struct ksu_lsm_hook *hook)
@@ -448,20 +459,58 @@ int ksu_register_lsm_hook(struct ksu_lsm_hook *hook)
     return ksu_lsm_hook(hook);
 }
 
-void ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook)
+int ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook)
 {
-    ksu_lsm_unhook(hook);
+    int ret = ksu_lsm_unhook(hook);
+
+    if (ret)
+        pr_err("lsm_hook: unregister %s failed: %d\n", hook->head_name ?: "unknown", ret);
+    return ret;
 }
+
+static int ksu_lsm_quiesce(void)
+{
+    int ret = 0;
+
+    /*
+     * Hold the same lock as ksu_lsm_hook()/ksu_lsm_unhook().  Setting the
+     * sticky quiescing flag under the lock closes the race where a new hook
+     * could be installed between a zero-count check and the return value.
+     * ksu_lsm_unhook() deliberately does not check the flag, so existing
+     * hooks can still be removed before a retry.
+     */
+    mutex_lock(&ksu_lsm_hook_lock);
+    ksu_lsm_quiescing = true;
+    if (ksu_lsm_hook_count != 0) {
+        pr_err("lsm_hook: refusing unload with %d tracked hooks\n", ksu_lsm_hook_count);
+        ret = -EOPNOTSUPP;
+    }
+    mutex_unlock(&ksu_lsm_hook_lock);
+    return ret;
+}
+
+static const struct ksu_subsystem ksu_lsm_subsystem = {
+    .name = "lsm_hook",
+    .quiesce = ksu_lsm_quiesce,
+};
 
 void __init ksu_lsm_hook_init(void)
 {
+    int ret;
+
+    ret = ksu_lifecycle_register(&ksu_lsm_subsystem);
+    if (ret) {
+        pr_emerg("lsm_hook: register lifecycle subsystem failed: %d\n", ret);
+        return;
+    }
     pr_info("lsm_hook: init, tracked hooks=%d\n", READ_ONCE(ksu_lsm_hook_count));
 }
 
-void __exit ksu_lsm_hook_exit(void)
+int __exit ksu_lsm_hook_exit(void)
 {
     struct ksu_lsm_hook *hooks[ARRAY_SIZE(ksu_lsm_hook_entries)];
     int count;
+    int failures = 0;
     int i;
 
     mutex_lock(&ksu_lsm_hook_lock);
@@ -470,6 +519,11 @@ void __exit ksu_lsm_hook_exit(void)
         hooks[i] = ksu_lsm_hook_entries[i].hook;
     mutex_unlock(&ksu_lsm_hook_lock);
 
-    for (i = count - 1; i >= 0; i--)
-        ksu_lsm_unhook(hooks[i]);
+    for (i = count - 1; i >= 0; i--) {
+        if (ksu_lsm_unhook(hooks[i])) {
+            pr_err("lsm_hook: exit: failed to restore %s\n", hooks[i]->head_name ?: "unknown");
+            failures++;
+        }
+    }
+    return failures;
 }

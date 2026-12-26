@@ -76,19 +76,30 @@ def split_single_arch(
 
 
 def resolve_arches(apk_path: Path, requested: List[str]) -> List[str]:
-    if requested:
-        # Preserve requested order, drop duplicates.
-        out: List[str] = []
-        seen = set()
-        for a in requested:
-            if a and a not in seen:
-                seen.add(a)
-                out.append(a)
-        return out
-
     discovered = list_apk_arches(apk_path)
     if not discovered:
         raise RuntimeError(f"No native libraries found in {apk_path}")
+
+    if requested:
+        # Preserve requested order, support comma-separated values and drop
+        # duplicates.
+        out: List[str] = []
+        seen = set()
+        for item in requested:
+            for part in str(item).split(","):
+                arch = part.strip()
+                if arch and arch not in seen:
+                    seen.add(arch)
+                    out.append(arch)
+
+        missing = [arch for arch in out if arch not in discovered]
+        if missing:
+            raise RuntimeError(
+                "Requested architecture(s) not present in APK: "
+                f"{', '.join(missing)} (available: {', '.join(discovered)})"
+            )
+        return out
+
     return discovered
 
 
@@ -190,6 +201,12 @@ def do_split(args: argparse.Namespace) -> int:
             aligned = tmp_dir / f"{arch}-aligned.apk"
 
             split_single_arch(apk, unsigned, arch)
+            output_arches = list_apk_arches(unsigned)
+            if output_arches != [arch]:
+                raise RuntimeError(
+                    f"Split APK for {arch} contains unexpected native libraries: "
+                    f"{', '.join(output_arches) if output_arches else '(none)'}"
+                )
             sign_apk(
                 unsigned,
                 aligned,
@@ -200,6 +217,8 @@ def do_split(args: argparse.Namespace) -> int:
                 args.key_pass,
             )
 
+        if not signed_path.exists() or signed_path.stat().st_size == 0:
+            raise RuntimeError(f"Signed APK was not produced for {arch}: {signed_path}")
         print(f"[OK] {arch:<16} -> {signed_path}")
 
     return 0

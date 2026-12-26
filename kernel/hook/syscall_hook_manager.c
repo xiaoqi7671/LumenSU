@@ -19,14 +19,23 @@
 #include "hook/setuid_hook.h"
 #include "hook/syscall_hook.h"
 #include "hook/syscall_event_bridge.h"
+#include "core/lifecycle.h"
+#include "ksu.h"
+#include "hook/permanent_gate.h"
 #if defined(__riscv)
 #include "hook/riscv64/syscall_regs.h"
 #endif
 
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+static bool ksu_hook_manager_accepting;
+static struct ksu_permanent_gate *ksu_sys_enter_gate;
+static void *ksu_sys_enter_callback;
+
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 {
+    if (!READ_ONCE(ksu_hook_manager_accepting))
+        return;
     if (!ksu_task_marked(current))
         return;
 
@@ -68,6 +77,8 @@ enum {
 };
 
 static struct kretprobe *tp_probes;
+static struct ksu_permanent_gate *tp_begin_gate;
+static struct ksu_permanent_gate *tp_end_gate;
 static unsigned int pending_changes;
 static bool tracking;
 
@@ -88,7 +99,7 @@ static void update_marker_mode_locked(void)
     // A NULL enter[1].func means there is no second callback
     // https://android.googlesource.com/kernel/common/+/1db959352f7b544304ad8dd38caa13a75cde388d/kernel/tracepoint.c#301
     ksu_only_listener = false;
-    if (enter && READ_ONCE(enter[0].func) == ksu_sys_enter_handler) {
+    if (enter && READ_ONCE(enter[0].func) == ksu_sys_enter_callback) {
         ksu_only_listener = !READ_ONCE(enter[1].func) && !rcu_access_pointer(__tracepoint_sys_exit.funcs);
     }
     rcu_read_unlock();
@@ -131,19 +142,36 @@ static void free_tp_probes(unsigned int count)
     tp_probes = NULL;
 }
 
-static void remove_tp_probes(void)
+static int remove_tp_probes(void)
 {
     unsigned long flags;
+    int ret;
 
     if (!tp_probes)
-        return;
+        return 0;
 
     ksu_tp_marker_lock(&flags);
     tracking = false;
     ksu_set_only_listener_locked(false);
     ksu_tp_marker_unlock(&flags);
 
+    if (tp_begin_gate) {
+        ret = ksu_permanent_gate_close_and_drain(tp_begin_gate, 30000);
+        if (ret) {
+            pr_err("hook_manager: tp begin gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
+    if (tp_end_gate) {
+        ret = ksu_permanent_gate_close_and_drain(tp_end_gate, 30000);
+        if (ret) {
+            pr_err("hook_manager: tp end gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
+
     free_tp_probes(TP_PROBE_COUNT);
+    return 0;
 }
 
 static void __init init_tp_probes(void)
@@ -169,12 +197,27 @@ static void __init init_tp_probes(void)
     tp_probes[TP_ADD_PROBE].kp.symbol_name = add_name;
     tp_probes[TP_REMOVE_PROBE].kp.symbol_name = "tracepoint_probe_unregister";
 
+    ret = ksu_permanent_gate_wrap_callback((void *)tp_change_begin, NULL, &tp_begin_gate);
+    if (ret) {
+        pr_warn("hook_manager: tp begin gate create failed: %d\n", ret);
+        kfree(tp_probes);
+        tp_probes = NULL;
+        goto shared;
+    }
+    ret = ksu_permanent_gate_wrap_callback((void *)tp_change_end, NULL, &tp_end_gate);
+    if (ret) {
+        pr_warn("hook_manager: tp end gate create failed: %d\n", ret);
+        kfree(tp_probes);
+        tp_probes = NULL;
+        goto shared;
+    }
+
     // syscall_regfunc misses additional probes on an already enabled event
     for (i = 0; i < TP_PROBE_COUNT; i++) {
         struct kretprobe *rp = &tp_probes[i];
 
-        rp->entry_handler = tp_change_begin;
-        rp->handler = tp_change_end;
+        rp->entry_handler = (kretprobe_handler_t)ksu_permanent_gate_code(tp_begin_gate);
+        rp->handler = (kretprobe_handler_t)ksu_permanent_gate_code(tp_end_gate);
         ret = register_kretprobe(rp);
         if (ret) {
             pr_warn("hook_manager: cannot track %s: %d\n", rp->kp.symbol_name, ret);
@@ -209,34 +252,213 @@ static void __init init_tp_probes(void)
 static inline void start_tp_tracking(void)
 {
 }
-static inline void remove_tp_probes(void)
+static inline int remove_tp_probes(void)
 {
+    return 0;
 }
 #endif
 
-static void __init ksu_register_sys_enter(void)
+static int __init ksu_register_sys_enter(void)
 {
     int ret;
+    int cleanup_ret;
 
     init_tp_probes();
     ksu_mark_running_process();
-    ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
+    ret = ksu_permanent_gate_wrap_callback((void *)ksu_sys_enter_handler, NULL, &ksu_sys_enter_gate);
+    if (ret) {
+        pr_err("hook_manager: failed to create sys_enter gate: %d\n", ret);
+        cleanup_ret = remove_tp_probes();
+        ksu_unmark_all_process();
+        return cleanup_ret ? cleanup_ret : ret;
+    }
+    ksu_sys_enter_callback = ksu_permanent_gate_code(ksu_sys_enter_gate);
+    ret = register_trace_prio_sys_enter(ksu_sys_enter_callback, NULL, INT_MIN);
     if (ret) {
         pr_err("hook_manager: failed to register sys_enter tracepoint: %d\n", ret);
-        remove_tp_probes();
+        /*
+         * The Gate was created but never published to the tracepoint.  Close
+         * and drain it so its handler no longer points at module code; the
+         * permanent Gate page itself remains owned by permanent_gate (it is
+         * never freed).  The registered lifecycle descriptor owns any further
+         * cleanup through quiesce on rollback.
+         */
+        cleanup_ret = ksu_permanent_gate_close_and_drain(ksu_sys_enter_gate, 30000);
+        if (cleanup_ret) {
+            pr_emerg("hook_manager: failed to close unpublished sys_enter gate: %d\n",
+                     cleanup_ret);
+        } else {
+            ksu_sys_enter_callback = NULL;
+        }
+        {
+            int tp_ret = remove_tp_probes();
+            if (!cleanup_ret)
+                cleanup_ret = tp_ret;
+        }
         ksu_unmark_all_process();
-        return;
+        return cleanup_ret ? cleanup_ret : ret;
     }
 
     sys_enter_registered = true;
     start_tp_tracking();
     pr_info("hook_manager: sys_enter tracepoint registered\n");
+    return 0;
 }
 #endif
 
-void __init ksu_syscall_hook_manager_init(void)
+static bool ksu_hook_manager_quiesced;
+
+static int ksu_syscall_hook_manager_quiesce(void)
 {
+    int failures = 0;
+
+    if (ksu_hook_manager_quiesced)
+        return 0;
+
+    pr_info("hook_manager: quiesce\n");
+
+    /*
+     * 1. Stop new redirection and synchronize the tracepoint callback so no
+     *    CPU can be inside ksu_sys_enter_handler after this point.
+     */
+    WRITE_ONCE(ksu_hook_manager_accepting, false);
+    smp_mb();
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+    if (ksu_sys_enter_gate) {
+        int ret = ksu_permanent_gate_close_and_drain(ksu_sys_enter_gate, 30000);
+        if (ret) {
+            pr_emerg("hook_manager: sys_enter gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
+    if (sys_enter_registered) {
+        unregister_trace_sys_enter(ksu_sys_enter_callback, NULL);
+        tracepoint_synchronize_unregister();
+        sys_enter_registered = false;
+        pr_info("hook_manager: sys_enter tracepoint unregistered\n");
+    }
+    {
+        int ret = remove_tp_probes();
+        if (ret) {
+            pr_emerg("hook_manager: tp probe gate drain failed: %d\n", ret);
+            return ret;
+        }
+        if (ksu_sys_enter_gate)
+            ksu_unmark_all_process();
+    }
+#endif
+
+    /*
+     * 2. Close permanent syscall Gates and drain admitted dispatcher calls.
+     *    A CPU that passed the tracepoint before unregister but has not yet
+     *    entered the dispatcher slot is handled by the Gate's permanent
+     *    fallback after close (or is counted if it entered before close).
+     *    Routing table/sucompat dependencies stay alive until this succeeds.
+     */
+#if defined(__aarch64__)
+    failures += ksu_syscall_hook_quiesce() ? 1 : 0;
+    if (failures) {
+        pr_emerg("hook_manager: syscall Gate drain failed; keeping routing and dependencies\n");
+        return failures;
+    }
+#else
+    /*
+     * x86_64/RISC-V still use the legacy module-text syscall dispatcher.  The
+     * active counter there cannot cover a CPU that already fetched the
+     * dispatcher pointer before table restoration, so never claim a safe
+     * quiesce on those architectures.  Keep all routing, handlers and
+     * dependency resources alive; the long-term module reference stays held.
+     */
+    pr_emerg("hook_manager: no permanent syscall Gate on this architecture; refusing quiesce\n");
+    return -EOPNOTSUPP;
+#endif
+
+    /* 3. No module dispatcher can execute now; drop routing and hook deps. */
+    ksu_unregister_syscall_hook(__NR_setresuid);
+    ksu_unregister_syscall_hook(__NR_execve);
+    ksu_unregister_syscall_hook(__NR_execveat);
+    ksu_unregister_syscall_hook(__NR_newfstatat);
+    ksu_unregister_syscall_hook(__NR_faccessat);
+
+    ksu_sucompat_exit();
+    failures += ksu_setuid_hook_exit();
+    if (failures) {
+        pr_emerg("hook_manager: %d dependency quiesce failure(s); keeping module reference path failed\n",
+                 failures);
+        return failures;
+    }
+    ksu_hook_manager_quiesced = true;
+    pr_info("hook_manager: QUIESCED\n");
+    return 0;
+}
+
+/* Normal boot: ksu_hook_execve_common() calls ksud and preinit handlers, so
+ * syscall must be quiesced (drained) before either provider. */
+static const char *const ksu_syscall_manager_deps_normal[] = {
+    "mount_hide", "supercall", "feature", "extension", "allowlist",
+    "sulog", "selinux_hide", "avc_spoof", "lsm_hook", "ksud", "preinit",
+};
+
+/* Late-load never initializes the ksud or preinit subsystems and disables
+ * the ksud execve key; depending on them would make the dependency graph
+ * reject an unknown subsystem. */
+static const char *const ksu_syscall_manager_deps_late[] = {
+    "mount_hide", "supercall", "feature", "extension", "allowlist",
+    "sulog", "selinux_hide", "avc_spoof", "lsm_hook",
+};
+
+static struct ksu_subsystem ksu_syscall_manager_subsystem = {
+    .name = "syscall",
+    .deps = ksu_syscall_manager_deps_late,
+    .nr_deps = ARRAY_SIZE(ksu_syscall_manager_deps_late),
+    .quiesce = ksu_syscall_hook_manager_quiesce,
+};
+
+int __init ksu_syscall_hook_manager_init(void)
+{
+    int ret;
+
     pr_info("hook_manager: ksu_hook_manager_init called\n");
+
+    /*
+     * Register the lifecycle descriptor before publishing any syscall hook,
+     * tracepoint or Gate.  A failed registration is sticky and must prevent
+     * the rest of this initializer from exposing module entry points.
+     */
+    if (ksu_late_loaded) {
+        ksu_syscall_manager_subsystem.deps = ksu_syscall_manager_deps_late;
+        ksu_syscall_manager_subsystem.nr_deps = ARRAY_SIZE(ksu_syscall_manager_deps_late);
+    } else {
+        ksu_syscall_manager_subsystem.deps = ksu_syscall_manager_deps_normal;
+        ksu_syscall_manager_subsystem.nr_deps = ARRAY_SIZE(ksu_syscall_manager_deps_normal);
+    }
+    /*
+     * mount_hide is initialized (and registers its own subsystem) before any
+     * syscall Hook is published; if it fails its sticky registration failure
+     * stops this initializer before syscall hooks exist.
+     */
+    ksu_setuid_hook_init();
+    if (ksu_lifecycle_registration_failed()) {
+        pr_emerg("hook_manager: dependency registration failed; refusing syscall hooks\n");
+        return -EAGAIN;
+    }
+
+    ret = ksu_lifecycle_register(&ksu_syscall_manager_subsystem);
+    if (ret) {
+        pr_emerg("hook_manager: lifecycle registration failed: %d; refusing hooks\n", ret);
+        return ret;
+    }
+
+    /*
+     * Install the permanent dispatcher Gate only after the syscall lifecycle
+     * descriptor is registered.  A failure here must abort before any routing
+     * handler or tracepoint is published.
+     */
+    ret = ksu_syscall_hook_init();
+    if (ret) {
+        pr_emerg("hook_manager: syscall dispatcher init failed: %d; refusing hooks\n", ret);
+        return ret;
+    }
 
     // Register syscall hooks via dispatcher
     ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
@@ -246,34 +468,20 @@ void __init ksu_syscall_hook_manager_init(void)
     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
 
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
-    ksu_register_sys_enter();
-#endif
-
-    ksu_setuid_hook_init();
-    ksu_sucompat_init();
-}
-
-void __exit ksu_syscall_hook_manager_exit(void)
-{
-    pr_info("hook_manager: ksu_hook_manager_exit called\n");
-#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
-    if (sys_enter_registered) {
-        remove_tp_probes();
-        unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
-        tracepoint_synchronize_unregister();
-        ksu_unmark_all_process();
-        pr_info("hook_manager: sys_enter tracepoint unregistered\n");
+    WRITE_ONCE(ksu_hook_manager_accepting, true);
+    smp_mb();
+    ret = ksu_register_sys_enter();
+    if (ret) {
+        pr_emerg("hook_manager: sys_enter registration failed: %d; aborting syscall hooks\n", ret);
+        return ret;
     }
 #endif
 
-    ksu_unregister_syscall_hook(__NR_setresuid);
-    ksu_unregister_syscall_hook(__NR_execve);
-    ksu_unregister_syscall_hook(__NR_execveat);
-    ksu_unregister_syscall_hook(__NR_newfstatat);
-    ksu_unregister_syscall_hook(__NR_faccessat);
+    ksu_sucompat_init();
+    return 0;
+}
 
-    ksu_syscall_hook_exit();
-
-    ksu_sucompat_exit();
-    ksu_setuid_hook_exit();
+int __exit ksu_syscall_hook_manager_exit(void)
+{
+    return ksu_syscall_hook_manager_quiesce();
 }

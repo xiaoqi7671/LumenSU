@@ -696,7 +696,8 @@ class SettingsRepositoryImpl : SettingsRepository {
 
     override fun isKernelUmountEnabled(): Boolean = Natives.isKernelUmountEnabled()
 
-    override fun setKernelUmountEnabled(enabled: Boolean): Boolean = Natives.setKernelUmountEnabled(enabled)
+    override fun setKernelUmountEnabled(enabled: Boolean): Boolean =
+        execKsud("feature set kernel_umount ${if (enabled) 1 else 0}", true)
 
     override suspend fun getSelinuxHideStatus(): String = getFeatureStatus("selinux_hide")
 

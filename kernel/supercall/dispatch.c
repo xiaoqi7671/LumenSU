@@ -34,6 +34,7 @@
 #include "extension/extension.h"
 #include "extension/umount_paths.h"
 #include "extension/version_spoof.h"
+#include "core/lifecycle.h"
 
 static int do_grant_root(void __user *arg)
 {
@@ -924,6 +925,37 @@ static int do_extension(void __user *arg)
     }
 }
 
+static int do_prepare_unload(void __user *arg)
+{
+    struct ksu_lifecycle_status st;
+    struct ksu_lifecycle_cmd out;
+    int ret;
+
+    ret = ksu_lifecycle_prepare_unload(&st);
+    out.state = st.state;
+    out.failed_subsystem = st.failed_subsystem;
+    out.error = st.error;
+    out.subsystem_count = st.subsystem_count;
+    if (copy_to_user(arg, &out, sizeof(out)))
+        return -EFAULT;
+    return ret;
+}
+
+static int do_get_lifecycle(void __user *arg)
+{
+    struct ksu_lifecycle_status st;
+    struct ksu_lifecycle_cmd out;
+
+    ksu_lifecycle_get_status(&st);
+    out.state = st.state;
+    out.failed_subsystem = st.failed_subsystem;
+    out.error = st.error;
+    out.subsystem_count = st.subsystem_count;
+    if (copy_to_user(arg, &out, sizeof(out)))
+        return -EFAULT;
+    return 0;
+}
+
 // IOCTL handlers mapping table
 // clang-format off
 static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
@@ -1120,6 +1152,18 @@ static const struct ksu_ioctl_cmd_map ksu_ioctl_handlers[] = {
         .name = "EXTENSION",
         .handler = do_extension,
         .perm_check = manager_or_root
+    },
+    {
+        .cmd = KSU_IOCTL_PREPARE_UNLOAD,
+        .name = "PREPARE_UNLOAD",
+        .handler = do_prepare_unload,
+        .perm_check = only_root
+    },
+    {
+        .cmd = KSU_IOCTL_GET_LIFECYCLE,
+        .name = "GET_LIFECYCLE",
+        .handler = do_get_lifecycle,
+        .perm_check = only_root
     },
     {
         .cmd = 0,

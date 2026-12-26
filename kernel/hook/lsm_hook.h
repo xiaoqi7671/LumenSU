@@ -59,7 +59,7 @@ int ksu_lsm_hook(struct ksu_lsm_hook *hook);
 
 // Restore the LSM hook entry previously patched by ksu_lsm_hook() back to the
 // original handler saved in hook->original, and remove it from global tracking.
-void ksu_lsm_unhook(struct ksu_lsm_hook *hook);
+int ksu_lsm_unhook(struct ksu_lsm_hook *hook);
 
 // --- BPF LSM chaining API (register/unregister) ---
 // Register a handler by replacing the BPF LSM implementation for this hook.
@@ -69,7 +69,8 @@ void ksu_lsm_unhook(struct ksu_lsm_hook *hook);
 int ksu_register_lsm_hook(struct ksu_lsm_hook *hook);
 
 // Undo ksu_register_lsm_hook() and restore the original BPF LSM handler.
-void ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook);
+// Returns 0 on success; a failed restore keeps the hook tracked for retry.
+int ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook);
 
 // --- Global lifecycle for tracked hooks ---
 // Initialize the internal tracking state used by hook/unhook and
@@ -77,8 +78,7 @@ void ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook);
 void ksu_lsm_hook_init(void);
 
 // Restore all currently tracked LSM hooks in reverse order and clear the
-// internal registry. Call this from module exit to avoid leaving patched LSM
-// hook slots behind.
-void ksu_lsm_hook_exit(void);
+// internal registry. Returns the number of hooks whose restoration failed.
+int ksu_lsm_hook_exit(void);
 
 #endif

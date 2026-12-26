@@ -14,6 +14,7 @@
 #include "util.h"
 #include "hook/syscall_hook.h"
 #include "preinit/preinit.h"
+#include "core/lifecycle.h"
 
 #define INIT_PATH "/system/bin/init"
 
@@ -27,13 +28,62 @@ module_param_named(preinit, ksu_preinit_enabled, bool, 0);
 // Owned here until PID 1 executes it; the init section holding the blob is
 // gone by then, so it lives in an unlinked shmem file.
 static struct file *ksu_preinit_file;
+/*
+ * Quiesce detaches the runner file into this slot instead of fput()ing it.
+ * Release drops it only after the syscall subsystem (the only caller of
+ * ksu_preinit_handle_execve()) has been drained.
+ */
+static struct file *ksu_preinit_detached_file;
+
+static int ksu_preinit_quiesce(void)
+{
+    struct file *file = xchg(&ksu_preinit_file, NULL);
+
+    if (file) {
+        /* The lifecycle transaction is serialized; a retry must not overwrite
+         * an already-detached file. */
+        if (!ksu_preinit_detached_file)
+            ksu_preinit_detached_file = file;
+        else
+            pr_err("preinit: quiesce found unexpected second active runner file\n");
+    }
+    pr_info("preinit: runner detached for release phase\n");
+    return 0;
+}
+
+static void ksu_preinit_release_stage(void)
+{
+    struct file *file = xchg(&ksu_preinit_detached_file, NULL);
+
+    if (file)
+        fput(file);
+    pr_info("preinit: released detached runner file\n");
+}
+
+static const struct ksu_subsystem ksu_preinit_subsystem = {
+    .name = "preinit",
+    .quiesce = ksu_preinit_quiesce,
+    .release = ksu_preinit_release_stage,
+};
+static bool ksu_preinit_subsystem_registered;
 
 void __init ksu_preinit_init(void)
 {
+    int lret;
+
     size_t size = ksu_preinit_runner_end - ksu_preinit_runner_start;
     struct file *file;
     loff_t pos = 0;
     ssize_t written;
+
+    if (!ksu_preinit_subsystem_registered) {
+        lret = ksu_lifecycle_register(&ksu_preinit_subsystem);
+        if (lret) {
+            pr_emerg("preinit: register lifecycle subsystem failed: %d; refusing staging\n", lret);
+            return;
+        }
+        ksu_preinit_subsystem_registered = true;
+    }
 
     if (!ksu_preinit_enabled) {
         pr_info("preinit: disabled\n");
@@ -77,7 +127,9 @@ void ksu_preinit_release(void)
 
 void ksu_preinit_exit(void)
 {
+    /* Legacy direct-exit helper; normal unload uses the staged release path. */
     ksu_preinit_release();
+    ksu_preinit_release_stage();
 }
 
 static bool is_selinux_setup(const char __user *const __user *argv_user)

@@ -13,7 +13,8 @@
 // 5: add EVENT_SERVICES with a start/skip result
 // 6: add KSU_IOCTL_LOOKUP_SYMBOLS and KSU_GET_INFO_FLAG_PREINIT; modules.rc and preinit may live under /metadata/vold/ksu
 // 7: UID policy snapshots and change notifications
-static const __u32 KERNEL_SU_UAPI_VERSION = 7;
+// 8: lifecycle prepare-unload and status ioctls
+static const __u32 KERNEL_SU_UAPI_VERSION = 8;
 
 /* Magic numbers for reboot hook to install fd */
 static const __u32 KSU_INSTALL_MAGIC1 = 0xDEADBEEF;
@@ -238,6 +239,14 @@ struct ksu_set_spoof_version_cmd {
     __u8 version[65]; /* Input: e.g., "#1 SMP PREEMPT Thu Jan 1 00:00:00 UTC 2026" */
 };
 
+struct ksu_lifecycle_cmd {
+    __u32 state; /* Output: enum ksu_lifecycle_state */
+    __u32 failed_subsystem; /* Output: subsystem index, ~0 if none */
+    __s32 error; /* Output: last quiesce error */
+    __u32 subsystem_count; /* Output: registered subsystem count */
+};
+
+
 /* IOCTL command definitions */
 static const __u32 KSU_IOCTL_GRANT_ROOT = _IOC(_IOC_NONE, 'K', 1, 0);
 static const __u32 KSU_IOCTL_GET_INFO = _IOR('K', 2, struct ksu_get_info_cmd);
@@ -274,5 +283,7 @@ static const __u32 KSU_IOCTL_GET_UID_POLICY_EVENT_FD = _IOW('K', 25, struct ksu_
 static const __u32 KSU_IOCTL_GET_FULL_VERSION = _IOC(_IOC_READ, 'K', 100, 0);
 static const __u32 KSU_IOCTL_HOOK_TYPE = _IOC(_IOC_READ, 'K', 101, 0);
 static const __u32 KSU_IOCTL_SET_SPOOF_VERSION = _IOC(_IOC_WRITE, 'K', 102, 0);
+static const __u32 KSU_IOCTL_PREPARE_UNLOAD = _IOWR('K', 103, struct ksu_lifecycle_cmd);
+static const __u32 KSU_IOCTL_GET_LIFECYCLE = _IOWR('K', 104, struct ksu_lifecycle_cmd);
 
 #endif

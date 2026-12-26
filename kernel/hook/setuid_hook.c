@@ -59,9 +59,11 @@ void __init ksu_setuid_hook_init(void)
     ksu_mount_hide_init();
 }
 
-void __exit ksu_setuid_hook_exit(void)
+int ksu_setuid_hook_exit(void)
 {
     pr_info("ksu_core_exit\n");
     ksu_kernel_umount_exit();
-    ksu_mount_hide_exit();
+    /* mount_hide has its own lifecycle subsystem and is quiesced in
+     * dependency order after syscall handlers are drained. */
+    return 0;
 }

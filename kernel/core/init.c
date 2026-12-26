@@ -33,6 +33,7 @@
 #include "infra/symbol_resolver.h"
 #include "preinit/preinit.h"
 #include "extension/extension.h"
+#include "lifecycle.h"
 
 #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
 #include <asm/cpufeature.h>
@@ -101,6 +102,34 @@ module_param(spoof_release, charp, 0);
 static char *spoof_version = NULL;
 module_param(spoof_version, charp, 0);
 
+static int ksu_abort_partial_init(int init_error)
+{
+    struct ksu_lifecycle_status rollback_status;
+    int rollback_ret = ksu_lifecycle_rollback_init(&rollback_status);
+
+    if (rollback_ret) {
+        /*
+         * The failed registration/dispatcher state is preserved and the
+         * long-term module reference is still held.  Returning success keeps
+         * the module resident (ordinary rmmod returns EBUSY) instead of
+         * letting the loader free a module that may still have live entries.
+         */
+        pr_emerg("lifecycle: rollback quiesce failed: %d; keeping module loaded fail-closed\n",
+                 rollback_ret);
+        return 0;
+    }
+    /*
+     * Every registered subsystem is quiesced and no unregistered subsystem
+     * published any hook before its registration.  Release private resources
+     * and let the loader unload a clean module.
+     */
+    ksu_lifecycle_release_all();
+    put_cred(ksu_cred);
+    ksu_cred = NULL;
+    ksu_lifecycle_abort_init();
+    return init_error ?: -EINVAL;
+}
+
 int __init kernelsu_init(void)
 {
     int ret;
@@ -141,9 +170,14 @@ int __init kernelsu_init(void)
         pr_alert("shell is allowed at init!");
     }
 
+    ret = ksu_lifecycle_init();
+    if (ret)
+        return ret;
+
     ksu_cred = prepare_creds();
     if (!ksu_cred) {
         pr_err("prepare cred failed!\n");
+        ksu_lifecycle_abort_init();
         return -ENOSYS;
     }
 
@@ -154,6 +188,7 @@ int __init kernelsu_init(void)
     if (ret) {
         put_cred(ksu_cred);
         ksu_cred = NULL;
+        ksu_lifecycle_abort_init();
         return ret;
     }
 
@@ -161,19 +196,31 @@ int __init kernelsu_init(void)
         ksu_spoof_version(spoof_release, spoof_version);
     }
 
-    ksu_syscall_hook_init();
-
     ksu_feature_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_sulog_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_adb_root_init();
     ksu_lsm_hook_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_selinux_hide_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_avc_spoof_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_shell_su_adb_only_init();
 
     ksu_supercalls_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_app_profile_init();
     ksu_extension_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_extension_register_all();
 
     if (ksu_late_loaded) {
@@ -189,15 +236,31 @@ int __init kernelsu_init(void)
         escape_to_root_for_init();
 
         ksu_allowlist_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
         ksu_load_allow_list();
         ksu_dynamic_manager_load();
 
         ksu_stop_ksud_execve_hook();
-        ksu_syscall_hook_manager_init();
+        ret = ksu_syscall_hook_manager_init();
+        if (ret) {
+            pr_emerg("lifecycle: syscall hook manager init failed: %d; aborting initialization\n", ret);
+            return ksu_abort_partial_init(ret);
+        }
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_throne_tracker_init();
-        ksu_observer_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
+        if (ksu_observer_init()) {
+            if (ksu_lifecycle_registration_failed())
+                goto init_registration_failed;
+            pr_warn("late-load: observer init failed; delayed retry scheduled\n");
+        }
         ksu_file_wrapper_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_boot_completed = true;
         track_throne(false);
@@ -212,17 +275,33 @@ int __init kernelsu_init(void)
         }
 
     } else {
-        ksu_syscall_hook_manager_init();
+        ret = ksu_syscall_hook_manager_init();
+        if (ret) {
+            pr_emerg("lifecycle: syscall hook manager init failed: %d; aborting initialization\n", ret);
+            return ksu_abort_partial_init(ret);
+        }
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_allowlist_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_throne_tracker_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_ksud_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_preinit_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_file_wrapper_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
     }
 
 #ifdef MODULE
@@ -231,39 +310,31 @@ int __init kernelsu_init(void)
 #endif
 #endif
     return 0;
+
+init_registration_failed:
+    pr_emerg("lifecycle: registration failed for %s (%d); aborting initialization\n",
+             ksu_lifecycle_registration_failed_name() ?: "<unknown>",
+             ksu_lifecycle_registration_error());
+    return ksu_abort_partial_init(ksu_lifecycle_registration_error() ?: -EINVAL);
 }
 
 void __exit kernelsu_exit(void)
 {
-    // Phase 1: Stop all hooks first to prevent new callbacks
-    ksu_syscall_hook_manager_exit();
-
-    ksu_supercalls_exit();
-
-    if (!ksu_late_loaded) {
-        ksu_ksud_exit();
-        ksu_preinit_exit();
+    /*
+     * module_exit() is not abortable.  Normal rmmod must never reach here
+     * before PREPARE_UNLOAD made the state QUIESCED; the long-term module
+     * reference enforces that.  If a forced unload bypasses module references,
+     * refuse to run unsafe hook teardown and make the bypass visible.
+     */
+    if (!ksu_lifecycle_is_quiesced()) {
+        pr_emerg("lifecycle: module_exit entered before QUIESCED; refusing unsafe cleanup\n");
+        return;
     }
 
-    // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
-    synchronize_rcu();
-
-    // Phase 2: Now safe to release data structures
-    ksu_observer_exit();
-
-    ksu_throne_tracker_exit();
-
-    ksu_allowlist_exit();
-
-    ksu_shell_su_adb_only_exit();
-    ksu_avc_spoof_exit();
-    ksu_selinux_hide_exit();
-    ksu_lsm_hook_exit();
-    ksu_adb_root_exit();
-    ksu_sulog_exit();
-    ksu_feature_exit();
-    ksu_module_blacklist_exit();
-    ksu_extension_exit();
+    /* Every subsystem was quiesced before the long-term reference was dropped.
+     * This phase only releases already-stopped private/shared data and does not
+     * perform un-cancellable hook restoration. */
+    ksu_lifecycle_release_all();
 
     put_cred(ksu_cred);
 }

@@ -19,6 +19,7 @@
 #include <linux/types.h>
 
 #include "extension.h"
+#include "core/lifecycle.h"
 #include "kpm.h"
 #include "cpu_spoof.h"
 #include "umount_paths.h"
@@ -30,6 +31,8 @@
 static const struct ksu_extension_handler *extension_handlers[KSU_EXTENSION_MAX];
 
 static DEFINE_MUTEX(extension_mutex);
+static bool ksu_extension_quiescing;
+static bool ksu_extension_subsystem_registered;
 
 static const char *const extension_names[KSU_EXTENSION_MAX] = {
     [KSU_EXTENSION_KPM] = "kpm",
@@ -209,6 +212,10 @@ int ksu_register_extension_handler(const struct ksu_extension_handler *handler)
         return -EINVAL;
 
     mutex_lock(&extension_mutex);
+    if (ksu_extension_quiescing) {
+        mutex_unlock(&extension_mutex);
+        return -ESHUTDOWN;
+    }
 
     if (extension_handlers[handler->extension_id])
         pr_warn("extension: handler for %u already registered, overwriting\n",
@@ -500,9 +507,36 @@ void ksu_extension_apply_forced(void)
     mutex_unlock(&extension_mutex);
 }
 
+static int ksu_extension_quiesce(void)
+{
+    mutex_lock(&extension_mutex);
+    ksu_extension_quiescing = true;
+    memset(extension_handlers, 0, sizeof(extension_handlers));
+    mutex_unlock(&extension_mutex);
+    return 0;
+}
+
+void ksu_extension_exit(void);
+
+static const struct ksu_subsystem ksu_extension_subsystem = {
+    .name = "extension",
+    .quiesce = ksu_extension_quiesce,
+    .release = ksu_extension_exit,
+};
+
 void __init ksu_extension_init(void)
 {
     int i;
+    int ret;
+
+    if (!ksu_extension_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_extension_subsystem);
+        if (ret) {
+            pr_emerg("extension: register lifecycle subsystem failed: %d\n", ret);
+            return;
+        }
+        ksu_extension_subsystem_registered = true;
+    }
 
     for (i = 0; i < KSU_EXTENSION_MAX; i++)
         extension_handlers[i] = NULL;
@@ -605,7 +639,7 @@ void __init ksu_extension_register_all(void)
     WRITE_ONCE(extensions_registered, true);
 }
 
-void __exit ksu_extension_exit(void)
+void ksu_extension_exit(void)
 {
     mutex_lock(&extension_mutex);
     memset(extension_handlers, 0, sizeof(extension_handlers));

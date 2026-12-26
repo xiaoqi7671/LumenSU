@@ -3,6 +3,8 @@
 #include <linux/rculist.h>
 #include <linux/mutex.h>
 #include <linux/task_work.h>
+#include "core/lifecycle.h"
+#include "hook/permanent_gate.h"
 #include <linux/capability.h>
 #include <linux/compiler.h>
 #include <linux/fs.h>
@@ -38,6 +40,8 @@
 static struct root_profile default_root_profile;
 // This means that we will umount modules by default!
 static struct non_root_profile default_non_root_profile = { .umount_modules = true };
+static struct ksu_permanent_gate *ksu_allowlist_tw_gate;
+static bool ksu_allowlist_subsystem_registered;
 
 static void __init init_default_profiles()
 {
@@ -539,7 +543,12 @@ void ksu_persistent_allow_list()
         pr_err("save_allow_list alloc cb err\b");
         goto put_task;
     }
-    cb->func = do_persistent_allow_list;
+    if (!ksu_permanent_gate_code(ksu_allowlist_tw_gate)) {
+        pr_warn("save_allow_list: task_work gate not ready, skipping\n");
+        kfree(cb);
+        goto put_task;
+    }
+    cb->func = ksu_permanent_gate_code(ksu_allowlist_tw_gate);
     if (task_work_add(tsk, cb, TWA_RESUME)) {
         kfree(cb);
         pr_warn("save_allow_list add task_work failed\n");
@@ -678,12 +687,44 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data
     }
 }
 
-void __init ksu_allowlist_init(void)
+static int ksu_allowlist_quiesce(void)
 {
-    init_default_profiles();
+    if (!ksu_allowlist_tw_gate)
+        return 0;
+    return ksu_permanent_gate_close_and_drain(ksu_allowlist_tw_gate, 30000);
 }
 
-void __exit ksu_allowlist_exit(void)
+void ksu_allowlist_exit(void);
+
+static const struct ksu_subsystem ksu_allowlist_subsystem = {
+    .name = "allowlist",
+    .quiesce = ksu_allowlist_quiesce,
+    .release = ksu_allowlist_exit,
+};
+
+void __init ksu_allowlist_init(void)
+{
+    int ret;
+
+    if (!ksu_allowlist_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_allowlist_subsystem);
+        if (ret) {
+            pr_emerg("allowlist: register lifecycle subsystem failed: %d\n", ret);
+            return;
+        }
+        ksu_allowlist_subsystem_registered = true;
+    }
+
+    init_default_profiles();
+    if (!ksu_allowlist_tw_gate) {
+        ret = ksu_permanent_gate_wrap_callback((void *)do_persistent_allow_list, (void *)kfree,
+                                               &ksu_allowlist_tw_gate);
+        if (ret)
+            pr_err("allowlist: failed to create task_work gate: %d\n", ret);
+    }
+}
+
+void ksu_allowlist_exit(void)
 {
     struct perm_data *np = NULL;
     struct hlist_node *tmp;

@@ -20,11 +20,21 @@
 #include "selinux/selinux.h"
 
 #include "infra/file_wrapper.h"
+#include "core/lifecycle.h"
+#include "hook/permanent_gate.h"
+#include <linux/list.h>
+#include <linux/mutex.h>
 
 struct ksu_file_wrapper {
     struct file *orig;
     struct file_operations ops;
+    struct list_head list;
 };
+
+static LIST_HEAD(ksu_file_wrappers);
+static DEFINE_MUTEX(ksu_file_wrappers_lock);
+static struct ksu_permanent_gate *ksu_wrapper_open_gate;
+static struct file_operations *ksu_file_wrapper_inode_fops_perm;
 
 static struct ksu_file_wrapper *ksu_create_file_wrapper(struct file *fp);
 
@@ -338,12 +348,19 @@ static void ksu_release_file_wrapper(struct ksu_file_wrapper *data);
 
 static int ksu_wrapper_release(struct inode *inode, struct file *filp)
 {
-    // https://cs.android.com/android/kernel/superproject/+/common-android-mainline:common/fs/file_table.c;l=467-473;drc=3be0b283b562eabbc2b1f3bb534dc8903079bbaa
-    // f_op->release is called before fops_put(f_op), so we put it manually.
-    fops_put(filp->f_op);
-    // prevent it from being put again
-    filp->f_op = NULL;
-    ksu_release_file_wrapper(filp->private_data);
+    struct ksu_file_wrapper *data = filp->private_data;
+
+    /*
+     * VFS calls fops_put(file->f_op) AFTER ->release returns.  Keeping
+     * filp->f_op (and this wrapper struct) alive until the release subsystem
+     * lets the final owner-reference module_put happen in kernel VFS code,
+     * never inside module text.  Only the wrapped file reference is dropped
+     * here.
+     */
+    if (data && data->orig) {
+        fput(data->orig);
+        data->orig = NULL;
+    }
     return 0;
 }
 
@@ -401,13 +418,38 @@ static struct ksu_file_wrapper *ksu_create_file_wrapper(struct file *fp)
     p->ops.splice_eof = fp->f_op->splice_eof ? ksu_wrapper_splice_eof : NULL;
 #endif
 
+    INIT_LIST_HEAD(&p->list);
+    mutex_lock(&ksu_file_wrappers_lock);
+    list_add_tail(&p->list, &ksu_file_wrappers);
+    mutex_unlock(&ksu_file_wrappers_lock);
+
     return p;
 }
 
 static void ksu_release_file_wrapper(struct ksu_file_wrapper *data)
 {
-    fput((struct file *)data->orig);
+    if (!data)
+        return;
+    mutex_lock(&ksu_file_wrappers_lock);
+    list_del_init(&data->list);
+    mutex_unlock(&ksu_file_wrappers_lock);
+    if (data->orig)
+        fput((struct file *)data->orig);
     kfree(data);
+}
+
+static void ksu_file_wrapper_release_all(void)
+{
+    struct ksu_file_wrapper *data, *tmp;
+
+    mutex_lock(&ksu_file_wrappers_lock);
+    list_for_each_entry_safe(data, tmp, &ksu_file_wrappers, list) {
+        list_del_init(&data->list);
+        if (data->orig)
+            fput(data->orig);
+        kfree(data);
+    }
+    mutex_unlock(&ksu_file_wrappers_lock);
 }
 
 static char *ksu_wrapper_d_dname(struct dentry *dentry, char *buffer, int buflen)
@@ -549,8 +591,14 @@ int ksu_install_file_wrapper(int fd)
     }
     if (wrapper_sec)
         wrapper_sec->sid = ksu_file_sid;
-    // Install open file operation for inode.
-    wrapper_inode->i_fop = &ksu_file_wrapper_inode_fops;
+    // Install the permanent fops page for the inode.  Its open callback is
+    // the permanent open Gate, so after quiesce a reopen cannot enter module
+    // text even if some inode reference survives.
+    if (!ksu_file_wrapper_inode_fops_perm) {
+        ret = -ENOMEM;
+        goto out_put_wrapper_file;
+    }
+    wrapper_inode->i_fop = ksu_file_wrapper_inode_fops_perm;
 
     struct path *orig_path = kmalloc(sizeof(struct path), GFP_KERNEL);
     if (!orig_path) {
@@ -582,8 +630,59 @@ done:
     return ret;
 }
 
+static int ksu_file_wrapper_quiesce(void)
+{
+    /*
+     * Every live wrapper fd references wrapper->ops.owner == THIS_MODULE and
+     * holds a module reference until VFS fops_put() runs AFTER ->release has
+     * returned.  The inode-fops open callback is a permanent Gate; closing and
+     * draining it prevents any reopen from entering module text.
+     */
+    if (ksu_wrapper_open_gate)
+        return ksu_permanent_gate_close_and_drain(ksu_wrapper_open_gate, 30000);
+    return 0;
+}
+
+static const struct ksu_subsystem ksu_file_wrapper_subsystem = {
+    .name = "file_wrapper",
+    .quiesce = ksu_file_wrapper_quiesce,
+    .release = ksu_file_wrapper_release_all,
+};
+static bool ksu_file_wrapper_subsystem_registered;
+
 void __init ksu_file_wrapper_init(void)
 {
+    int lret;
+
+    if (!ksu_file_wrapper_subsystem_registered) {
+        lret = ksu_lifecycle_register(&ksu_file_wrapper_subsystem);
+        if (lret) {
+            pr_emerg("file_wrapper: register lifecycle subsystem failed: %d; refusing hooks\n", lret);
+            return;
+        }
+        ksu_file_wrapper_subsystem_registered = true;
+    }
+
+    if (!ksu_wrapper_open_gate) {
+        lret = ksu_permanent_gate_wrap_callback_raw((void *)ksu_wrapper_open, NULL, 0,
+                                                    &ksu_wrapper_open_gate);
+        if (lret)
+            pr_err("file_wrapper: failed to create open gate: %d\n", lret);
+    }
+    if (!ksu_file_wrapper_inode_fops_perm) {
+        ksu_file_wrapper_inode_fops_perm = (struct file_operations *)__get_free_page(GFP_KERNEL);
+        if (!ksu_file_wrapper_inode_fops_perm) {
+            pr_err("file_wrapper: failed to allocate permanent inode fops page\n");
+        } else if (ksu_wrapper_open_gate) {
+            memcpy(ksu_file_wrapper_inode_fops_perm, &ksu_file_wrapper_inode_fops,
+                   sizeof(*ksu_file_wrapper_inode_fops_perm));
+            ksu_file_wrapper_inode_fops_perm->owner = NULL;
+            ksu_file_wrapper_inode_fops_perm->open =
+                (int (*)(struct inode *, struct file *))ksu_permanent_gate_code(ksu_wrapper_open_gate);
+        }
+    }
+
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
     static const struct file_operations tmp = { .owner = THIS_MODULE };
     struct file *dummy = anon_inode_getfile("dummy", &tmp, NULL, 0);
