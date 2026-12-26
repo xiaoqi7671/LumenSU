@@ -101,8 +101,15 @@ function Stdio() {
         childCallbackName
       );
     } catch (error) {
-      child.emit("error", error);
-      cleanup(childCallbackName);
+      // Defer the error event until after spawn() returns so callers can attach
+      // a listener before the error is emitted.
+      Promise.resolve().then(() => {
+        try {
+          child.emit("error", error);
+        } finally {
+          cleanup(childCallbackName);
+        }
+      });
     }
     return child;
   }

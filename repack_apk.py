@@ -301,8 +301,8 @@ def repack_apk(
                         try:
                             run_cmd([str(strip_tool), "--strip-all", str(tmp_so)], "strip failed")
                             data = tmp_so.read_bytes()
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            print(f"[WARN] strip failed for {name}: {exc}", file=sys.stderr)
                 new_info = ZipInfo(filename=name, date_time=info.date_time)
                 new_info.compress_type = info.compress_type
                 new_info.external_attr = info.external_attr
