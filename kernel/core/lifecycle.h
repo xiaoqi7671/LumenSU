@@ -61,8 +61,12 @@ struct ksu_subsystem {
 int ksu_lifecycle_init(void);
 void ksu_lifecycle_abort_init(void);
 int ksu_lifecycle_register(const struct ksu_subsystem *subsystem);
+bool ksu_lifecycle_registration_failed(void);
+int ksu_lifecycle_registration_error(void);
+const char *ksu_lifecycle_registration_failed_name(void);
 
 int ksu_lifecycle_prepare_unload(struct ksu_lifecycle_status *status);
+int ksu_lifecycle_rollback_init(struct ksu_lifecycle_status *status);
 void ksu_lifecycle_get_status(struct ksu_lifecycle_status *status);
 bool ksu_lifecycle_is_quiesced(void);
 void ksu_lifecycle_release_all(void);

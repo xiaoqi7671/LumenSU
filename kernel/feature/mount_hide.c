@@ -754,16 +754,24 @@ static const struct ksu_subsystem ksu_mount_hide_subsystem = {
     .name = "mount_hide",
     .quiesce = ksu_mount_hide_quiesce,
 };
+static bool ksu_mount_hide_subsystem_registered;
 
 void __init ksu_mount_hide_init(void)
 {
     int ret;
 
+    /* Register before publishing the feature handler or enabling the Gates. */
+    if (!ksu_mount_hide_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_mount_hide_subsystem);
+        if (ret) {
+            pr_emerg("mount_hide: lifecycle registration failed: %d; refusing hooks\n", ret);
+            return;
+        }
+        ksu_mount_hide_subsystem_registered = true;
+    }
+
     if (ksu_register_feature_handler(&mount_hide_handler))
         pr_err("Failed to register mount_hide feature handler\n");
-    ret = ksu_lifecycle_register(&ksu_mount_hide_subsystem);
-    if (ret)
-        pr_emerg("mount_hide: lifecycle registration failed: %d\n", ret);
 
     mutex_lock(&ksu_mount_hide_mutex);
     if (ksu_mount_hide_enabled && !ksu_mount_hide_running) {

@@ -20,6 +20,7 @@
 #include "hook/syscall_hook.h"
 #include "hook/syscall_event_bridge.h"
 #include "core/lifecycle.h"
+#include "ksu.h"
 #include "hook/permanent_gate.h"
 #if defined(__riscv)
 #include "hook/riscv64/syscall_regs.h"
@@ -341,11 +342,15 @@ static int ksu_syscall_hook_manager_quiesce(void)
         return failures;
     }
 #else
-    failures += ksu_syscall_hook_exit() ? 1 : 0;
-    if (failures) {
-        pr_emerg("hook_manager: legacy syscall exit failed; keeping dependencies\n");
-        return failures;
-    }
+    /*
+     * x86_64/RISC-V still use the legacy module-text syscall dispatcher.  The
+     * active counter there cannot cover a CPU that already fetched the
+     * dispatcher pointer before table restoration, so never claim a safe
+     * quiesce on those architectures.  Keep all routing, handlers and
+     * dependency resources alive; the long-term module reference stays held.
+     */
+    pr_emerg("hook_manager: no permanent syscall Gate on this architecture; refusing quiesce\n");
+    return -EOPNOTSUPP;
 #endif
 
     /* 3. No module dispatcher can execute now; drop routing and hook deps. */
@@ -367,15 +372,25 @@ static int ksu_syscall_hook_manager_quiesce(void)
     return 0;
 }
 
-static const char *const ksu_syscall_manager_deps[] = {
+/* Normal boot: ksu_hook_execve_common() calls ksud and preinit handlers, so
+ * syscall must be quiesced (drained) before either provider. */
+static const char *const ksu_syscall_manager_deps_normal[] = {
+    "mount_hide", "supercall", "feature", "extension", "allowlist",
+    "sulog", "selinux_hide", "avc_spoof", "lsm_hook", "ksud", "preinit",
+};
+
+/* Late-load never initializes the ksud or preinit subsystems and disables
+ * the ksud execve key; depending on them would make the dependency graph
+ * reject an unknown subsystem. */
+static const char *const ksu_syscall_manager_deps_late[] = {
     "mount_hide", "supercall", "feature", "extension", "allowlist",
     "sulog", "selinux_hide", "avc_spoof", "lsm_hook",
 };
 
-static const struct ksu_subsystem ksu_syscall_manager_subsystem = {
+static struct ksu_subsystem ksu_syscall_manager_subsystem = {
     .name = "syscall",
-    .deps = ksu_syscall_manager_deps,
-    .nr_deps = ARRAY_SIZE(ksu_syscall_manager_deps),
+    .deps = ksu_syscall_manager_deps_late,
+    .nr_deps = ARRAY_SIZE(ksu_syscall_manager_deps_late),
     .quiesce = ksu_syscall_hook_manager_quiesce,
 };
 
@@ -384,6 +399,35 @@ void __init ksu_syscall_hook_manager_init(void)
     int ret;
 
     pr_info("hook_manager: ksu_hook_manager_init called\n");
+
+    /*
+     * Register the lifecycle descriptor before publishing any syscall hook,
+     * tracepoint or Gate.  A failed registration is sticky and must prevent
+     * the rest of this initializer from exposing module entry points.
+     */
+    if (ksu_late_loaded) {
+        ksu_syscall_manager_subsystem.deps = ksu_syscall_manager_deps_late;
+        ksu_syscall_manager_subsystem.nr_deps = ARRAY_SIZE(ksu_syscall_manager_deps_late);
+    } else {
+        ksu_syscall_manager_subsystem.deps = ksu_syscall_manager_deps_normal;
+        ksu_syscall_manager_subsystem.nr_deps = ARRAY_SIZE(ksu_syscall_manager_deps_normal);
+    }
+    /*
+     * mount_hide is initialized (and registers its own subsystem) before any
+     * syscall Hook is published; if it fails its sticky registration failure
+     * stops this initializer before syscall hooks exist.
+     */
+    ksu_setuid_hook_init();
+    if (ksu_lifecycle_registration_failed()) {
+        pr_emerg("hook_manager: dependency registration failed; refusing syscall hooks\n");
+        return;
+    }
+
+    ret = ksu_lifecycle_register(&ksu_syscall_manager_subsystem);
+    if (ret) {
+        pr_emerg("hook_manager: lifecycle registration failed: %d; refusing hooks\n", ret);
+        return;
+    }
 
     // Register syscall hooks via dispatcher
     ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
@@ -398,12 +442,7 @@ void __init ksu_syscall_hook_manager_init(void)
     ksu_register_sys_enter();
 #endif
 
-    ksu_setuid_hook_init();
     ksu_sucompat_init();
-
-    ret = ksu_lifecycle_register(&ksu_syscall_manager_subsystem);
-    if (ret)
-        pr_emerg("hook_manager: lifecycle registration failed: %d\n", ret);
 }
 
 int __exit ksu_syscall_hook_manager_exit(void)

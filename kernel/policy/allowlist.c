@@ -704,19 +704,21 @@ void __init ksu_allowlist_init(void)
 {
     int ret;
 
+    if (!ksu_allowlist_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_allowlist_subsystem);
+        if (ret) {
+            pr_emerg("allowlist: register lifecycle subsystem failed: %d\n", ret);
+            return;
+        }
+        ksu_allowlist_subsystem_registered = true;
+    }
+
     init_default_profiles();
     if (!ksu_allowlist_tw_gate) {
         ret = ksu_permanent_gate_wrap_callback((void *)do_persistent_allow_list, (void *)kfree,
                                                &ksu_allowlist_tw_gate);
         if (ret)
             pr_err("allowlist: failed to create task_work gate: %d\n", ret);
-    }
-    if (!ksu_allowlist_subsystem_registered) {
-        ret = ksu_lifecycle_register(&ksu_allowlist_subsystem);
-        if (ret)
-            pr_err("allowlist: register lifecycle subsystem failed: %d\n", ret);
-        else
-            ksu_allowlist_subsystem_registered = true;
     }
 }
 

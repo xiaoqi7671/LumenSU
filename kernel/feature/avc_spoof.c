@@ -258,6 +258,15 @@ void __init ksu_avc_spoof_init(void)
 {
     int ret;
 
+    if (!ksu_avc_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_avc_subsystem);
+        if (ret) {
+            pr_emerg("avc_spoof: register lifecycle subsystem failed: %d; refusing hooks\n", ret);
+            return;
+        }
+        ksu_avc_subsystem_registered = true;
+    }
+
 #ifndef CONFIG_KPROBES
     pr_warn("avc_spoof: CONFIG_KPROBES is disabled; feature unavailable\n");
 #else
@@ -265,13 +274,6 @@ void __init ksu_avc_spoof_init(void)
     if (!avc_spoof_registered)
         pr_err("avc_spoof: failed to register feature handler\n");
 #endif
-    if (!ksu_avc_subsystem_registered) {
-        ret = ksu_lifecycle_register(&ksu_avc_subsystem);
-        if (ret)
-            pr_err("avc_spoof: register lifecycle subsystem failed: %d\n", ret);
-        else
-            ksu_avc_subsystem_registered = true;
-    }
 }
 
 void ksu_avc_spoof_exit(void)

@@ -58,6 +58,9 @@ static ksu_module_alloc_fn ksu_module_alloc;
 static ksu_is_module_text_fn ksu_is_module_text_address;
 static ksu_set_memory_fn ksu_set_memory_ro;
 static ksu_set_memory_fn ksu_set_memory_x;
+/* Resolved lazily; only needed to restore permissions on an unpublished Gate
+ * cleanup path. */
+static ksu_set_memory_fn ksu_set_memory_rw;
 
 static int __nocfi ksu_gate_resolve_allocators(void)
 {
@@ -117,6 +120,18 @@ static int __nocfi ksu_gate_make_code_rx(unsigned long addr)
 static int __nocfi ksu_gate_make_page_ro(unsigned long addr)
 {
     return ksu_set_memory_ro ? ksu_set_memory_ro(addr, 1) : -ENOSYS;
+}
+
+static int __nocfi ksu_gate_make_page_rw(unsigned long addr)
+{
+    if (!ksu_set_memory_rw) {
+        unsigned long sym = find_kernel_symbol_exact("set_memory_rw");
+
+        if (!sym)
+            return -ENOSYS;
+        ksu_set_memory_rw = (ksu_set_memory_fn)sym;
+    }
+    return ksu_set_memory_rw(addr, 1);
 }
 
 static void ksu_gate_flush_icache(void *start, size_t size)
@@ -195,6 +210,8 @@ int ksu_permanent_gate_create(const struct ksu_gate_create_params *params,
     unsigned long rw_page, meta_page, code_page;
     void *code;
     size_t size;
+    bool meta_perm_touched = false;
+    bool code_perm_touched = false;
     int ret;
 
     if (!params || !out || !params->module_handler)
@@ -296,6 +313,9 @@ int ksu_permanent_gate_create(const struct ksu_gate_create_params *params,
         goto fail_unpublished;
     }
 
+    /* From this point on the page permissions may have changed, so cleanup
+     * must restore them before freeing the page. */
+    meta_perm_touched = true;
     ret = ksu_gate_make_page_ro(meta_page);
     if (ret) {
         pr_err("permanent_gate: metadata set_memory_ro failed: %d\n", ret);
@@ -308,6 +328,7 @@ int ksu_permanent_gate_create(const struct ksu_gate_create_params *params,
     *(void **)((char *)code + (tmpl->meta_literal - tmpl->start)) = meta;
     ksu_gate_flush_icache(code, size);
 
+    code_perm_touched = true;
     ret = ksu_gate_make_code_rx(code_page);
     if (ret)
         goto fail_unpublished;
@@ -335,11 +356,41 @@ int ksu_permanent_gate_create(const struct ksu_gate_create_params *params,
 
 fail_unpublished:
     /*
-     * Never published to any external slot.  Do not free the metadata page
-     * after set_memory_ro failure because it may already be RO; leave it.
-     * The Gate is not in the registry and no function pointer refers to it.
+     * Never published to any external slot and not in the registry.  The
+     * rw page was never permission-modified and can always be freed.  The
+     * metadata/code pages are freed only after successfully restoring their
+     * writable permission; if a page's permission cannot be restored, keep
+     * only that page and log the exact leak instead of freeing a page whose
+     * mapping state is unknown.
      */
-    kfree(gate);
+    {
+        bool free_meta = true;
+        bool free_code = true;
+
+        if (meta_perm_touched) {
+            int r = ksu_gate_make_page_rw(meta_page);
+            if (r) {
+                pr_err("permanent_gate: cannot restore metadata page 0x%lx for cleanup: %d; keeping page\n",
+                       meta_page, r);
+                free_meta = false;
+            }
+        }
+        if (code_perm_touched) {
+            int r = ksu_gate_make_page_rw(code_page);
+            if (r) {
+                pr_err("permanent_gate: cannot restore code page 0x%lx for cleanup: %d; keeping page\n",
+                       code_page, r);
+                free_code = false;
+            }
+        }
+
+        free_page(rw_page);
+        if (free_meta)
+            free_page(meta_page);
+        if (free_code)
+            vfree((void *)code_page);
+        kfree(gate);
+    }
     return ret;
 }
 

@@ -414,14 +414,16 @@ void __init ksu_throne_tracker_init()
 {
     int ret;
 
-    ksu_sig_fallback_init();
     if (!ksu_throne_subsystem_registered) {
         ret = ksu_lifecycle_register(&ksu_throne_subsystem);
-        if (ret)
-            pr_err("throne_tracker: register lifecycle subsystem failed: %d\n", ret);
-        else
-            ksu_throne_subsystem_registered = true;
+        if (ret) {
+            pr_emerg("throne_tracker: register lifecycle subsystem failed: %d; refusing hooks\n", ret);
+            return;
+        }
+        ksu_throne_subsystem_registered = true;
     }
+
+    ksu_sig_fallback_init();
 }
 
 void ksu_throne_tracker_exit()

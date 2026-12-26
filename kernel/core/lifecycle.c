@@ -10,7 +10,18 @@
 
 #define KSU_MAX_SUBSYSTEMS 48
 
+/*
+ * State lock protects only the lifecycle state, the registration table and
+ * status fields.  It is never held while a subsystem callback runs.
+ */
 static DEFINE_MUTEX(ksu_lifecycle_mutex);
+/*
+ * Transaction lock serializes prepare_unload() and release_all().  It is held
+ * across callbacks so two teardown transactions cannot interleave, but it is
+ * not the state lock: callbacks may call read-only lifecycle APIs without
+ * deadlocking on ksu_lifecycle_mutex.
+ */
+static DEFINE_MUTEX(ksu_lifecycle_txn_mutex);
 
 static enum ksu_lifecycle_state ksu_global_state = KSU_LIFECYCLE_RUNNING;
 static enum ksu_subsystem_state ksu_sub_state[KSU_MAX_SUBSYSTEMS];
@@ -21,6 +32,16 @@ static int ksu_last_error;
 static bool ksu_long_ref_held;
 static bool ksu_initialized;
 static bool ksu_released;
+
+/*
+ * Sticky registration failure.  If any subsystem could not be registered, the
+ * dependency graph is incomplete and can never be treated as safe to unload,
+ * even if a later registration retry succeeds.  Only a full
+ * ksu_lifecycle_init() reinitialization clears these fields.
+ */
+static bool ksu_registration_failed;
+static int ksu_registration_error;
+static const char *ksu_registration_failed_name;
 
 static int ksu_find_subsystem_locked(const char *name)
 {
@@ -52,7 +73,8 @@ static void ksu_fill_status_locked(struct ksu_lifecycle_status *status)
  * runs first.  Unknown dependency or a cycle is a hard failure: the lifecycle
  * manager never guesses an order.
  */
-static int ksu_lifecycle_order_locked(unsigned int *order, unsigned int *order_count)
+static int ksu_lifecycle_order_locked(unsigned int *order, unsigned int *order_count,
+                                      bool allow_missing_deps)
 {
     bool done[KSU_MAX_SUBSYSTEMS] = {};
     unsigned int i, j, produced = 0;
@@ -62,6 +84,8 @@ static int ksu_lifecycle_order_locked(unsigned int *order, unsigned int *order_c
 
         for (j = 0; j < sub->nr_deps; j++) {
             if (ksu_find_subsystem_locked(sub->deps[j]) < 0) {
+                if (allow_missing_deps)
+                    continue;
                 pr_err("lifecycle: %s depends on unknown subsystem %s\n", sub->name, sub->deps[j]);
                 return -EINVAL;
             }
@@ -116,8 +140,10 @@ int ksu_lifecycle_init(void)
     unsigned int i;
 
     mutex_lock(&ksu_lifecycle_mutex);
-    for (i = 0; i < KSU_MAX_SUBSYSTEMS; i++)
+    for (i = 0; i < KSU_MAX_SUBSYSTEMS; i++) {
         ksu_sub_state[i] = KSU_SUBSYSTEM_UNINIT;
+        ksu_subsystems[i] = NULL;
+    }
     ksu_subsystem_count = 0;
     ksu_global_state = KSU_LIFECYCLE_RUNNING;
     ksu_failed_subsystem = 0xffffffffU;
@@ -125,6 +151,9 @@ int ksu_lifecycle_init(void)
     ksu_initialized = false;
     ksu_released = false;
     ksu_long_ref_held = false;
+    ksu_registration_failed = false;
+    ksu_registration_error = 0;
+    ksu_registration_failed_name = NULL;
 
     if (!try_module_get(THIS_MODULE)) {
         pr_err("lifecycle: failed to take long-term module reference\n");
@@ -151,15 +180,47 @@ void ksu_lifecycle_abort_init(void)
     pr_warn("lifecycle: initialization aborted, long-term reference released\n");
 }
 
-int ksu_lifecycle_register(const struct ksu_subsystem *subsystem)
+bool ksu_lifecycle_registration_failed(void)
 {
-    int ret = 0;
-
-    if (!subsystem || !subsystem->name || !subsystem->quiesce)
-        return -EINVAL;
+    bool failed;
 
     mutex_lock(&ksu_lifecycle_mutex);
-    if (!ksu_initialized) {
+    failed = ksu_registration_failed;
+    mutex_unlock(&ksu_lifecycle_mutex);
+    return failed;
+}
+
+int ksu_lifecycle_registration_error(void)
+{
+    int error;
+
+    mutex_lock(&ksu_lifecycle_mutex);
+    error = ksu_registration_error;
+    mutex_unlock(&ksu_lifecycle_mutex);
+    return error;
+}
+
+const char *ksu_lifecycle_registration_failed_name(void)
+{
+    const char *name;
+
+    mutex_lock(&ksu_lifecycle_mutex);
+    name = ksu_registration_failed_name;
+    mutex_unlock(&ksu_lifecycle_mutex);
+    return name;
+}
+
+int ksu_lifecycle_register(const struct ksu_subsystem *subsystem)
+{
+    const char *name;
+    int ret = 0;
+
+    mutex_lock(&ksu_lifecycle_mutex);
+    name = (subsystem && subsystem->name) ? subsystem->name : "<invalid>";
+
+    if (!subsystem || !subsystem->name || !subsystem->quiesce) {
+        ret = -EINVAL;
+    } else if (!ksu_initialized) {
         ret = -ENODEV;
     } else if (ksu_global_state != KSU_LIFECYCLE_RUNNING) {
         ret = -EBUSY;
@@ -172,6 +233,16 @@ int ksu_lifecycle_register(const struct ksu_subsystem *subsystem)
         ksu_sub_state[ksu_subsystem_count] = KSU_SUBSYSTEM_RUNNING;
         ksu_subsystem_count++;
     }
+
+    if (ret) {
+        if (!ksu_registration_failed) {
+            ksu_registration_failed = true;
+            ksu_registration_error = ret;
+            ksu_registration_failed_name = name;
+        }
+        pr_emerg("lifecycle: registration failed for %s: %d (sticky, unload will fail-closed)\n",
+                 name, ret);
+    }
     mutex_unlock(&ksu_lifecycle_mutex);
     return ret;
 }
@@ -183,19 +254,40 @@ int ksu_lifecycle_prepare_unload(struct ksu_lifecycle_status *status)
     unsigned int i;
     int ret = 0;
 
+    mutex_lock(&ksu_lifecycle_txn_mutex);
     mutex_lock(&ksu_lifecycle_mutex);
 
     if (!ksu_initialized) {
         ksu_last_error = -ENODEV;
         ksu_fill_status_locked(status);
         mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
         return -ENODEV;
     }
 
     if (ksu_global_state == KSU_LIFECYCLE_QUIESCED || ksu_global_state == KSU_LIFECYCLE_RELEASING) {
         ksu_fill_status_locked(status);
         mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
         return 0;
+    }
+
+    /*
+     * An incomplete registration graph is permanently unquiesceable.  This
+     * check runs before any callback or state change that could drop the
+     * long-term module reference.
+     */
+    if (ksu_registration_failed) {
+        ret = ksu_registration_error ? ksu_registration_error : -EOPNOTSUPP;
+        ksu_global_state = KSU_LIFECYCLE_QUIESCE_FAILED;
+        ksu_failed_subsystem = 0xffffffffU;
+        ksu_last_error = ret;
+        pr_emerg("lifecycle: refusing unload: registration failed for %s (%d)\n",
+                 ksu_registration_failed_name ?: "<unknown>", ret);
+        ksu_fill_status_locked(status);
+        mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
+        return ret;
     }
 
     /* Fail closed: with no registered quiesce providers we cannot prove any
@@ -206,48 +298,64 @@ int ksu_lifecycle_prepare_unload(struct ksu_lifecycle_status *status)
         ksu_last_error = -EOPNOTSUPP;
         ksu_fill_status_locked(status);
         mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
         pr_err("lifecycle: quiesce failed: no subsystem is registered\n");
         return -EOPNOTSUPP;
     }
 
-    ret = ksu_lifecycle_order_locked(order, &order_count);
+    ret = ksu_lifecycle_order_locked(order, &order_count, false);
     if (ret) {
         ksu_global_state = KSU_LIFECYCLE_QUIESCE_FAILED;
         ksu_failed_subsystem = 0xffffffffU;
         ksu_last_error = ret;
         ksu_fill_status_locked(status);
         mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
         return ret;
     }
 
+    /* Set QUIESCING while holding the state lock so new registrations are
+     * rejected before the first callback runs, then release the state lock.
+     * The transaction lock keeps the registered table stable for the whole
+     * callback sequence. */
     ksu_global_state = KSU_LIFECYCLE_QUIESCING;
     ksu_last_error = 0;
+    mutex_unlock(&ksu_lifecycle_mutex);
 
     for (i = 0; i < order_count; i++) {
         unsigned int idx = order[i];
-        const struct ksu_subsystem *sub = ksu_subsystems[idx];
+        const struct ksu_subsystem *sub;
+        enum ksu_subsystem_state state;
 
-        /* Already quiesced in an earlier attempt: skip irreversible work. */
-        if (ksu_sub_state[idx] == KSU_SUBSYSTEM_QUIESCED || ksu_sub_state[idx] == KSU_SUBSYSTEM_RELEASED)
+        mutex_lock(&ksu_lifecycle_mutex);
+        sub = ksu_subsystems[idx];
+        state = ksu_sub_state[idx];
+        if (state == KSU_SUBSYSTEM_QUIESCED || state == KSU_SUBSYSTEM_RELEASED) {
+            mutex_unlock(&ksu_lifecycle_mutex);
             continue;
-
+        }
         ksu_sub_state[idx] = KSU_SUBSYSTEM_QUIESCING;
+        mutex_unlock(&ksu_lifecycle_mutex);
+
         ret = sub->quiesce();
+
+        mutex_lock(&ksu_lifecycle_mutex);
         if (ret) {
             ksu_sub_state[idx] = KSU_SUBSYSTEM_FAILED;
             ksu_global_state = KSU_LIFECYCLE_QUIESCE_FAILED;
             ksu_failed_subsystem = idx;
             ksu_last_error = ret;
-            /* Do NOT release any subsystem, do NOT drop the long-term
-             * reference.  Previously closed gates stay closed. */
             pr_err("lifecycle: quiesce failed at %s: %d\n", sub->name, ret);
             ksu_fill_status_locked(status);
             mutex_unlock(&ksu_lifecycle_mutex);
+            mutex_unlock(&ksu_lifecycle_txn_mutex);
             return ret;
         }
         ksu_sub_state[idx] = KSU_SUBSYSTEM_QUIESCED;
+        mutex_unlock(&ksu_lifecycle_mutex);
     }
 
+    mutex_lock(&ksu_lifecycle_mutex);
     ksu_global_state = KSU_LIFECYCLE_QUIESCED;
     ksu_failed_subsystem = 0xffffffffU;
     ksu_last_error = 0;
@@ -264,7 +372,99 @@ int ksu_lifecycle_prepare_unload(struct ksu_lifecycle_status *status)
     }
     ksu_fill_status_locked(status);
     mutex_unlock(&ksu_lifecycle_mutex);
+    mutex_unlock(&ksu_lifecycle_txn_mutex);
     pr_info("lifecycle: QUIESCED; long-term module reference released\n");
+    return 0;
+}
+
+/*
+ * Initialization rollback path.  This is distinct from PREPARE_UNLOAD: a
+ * sticky registration failure still forbids normal unload, but during module
+ * init every subsystem registers before publishing an external entry.  A
+ * missing dependency therefore means that provider never registered (and
+ * therefore never published anything), so it is safe to quiesce and release
+ * all subsystems that did register.  If every registered subsystem quiesces,
+ * the incomplete graph is proven stopped and the sticky failure may be cleared
+ * before the loader aborts the module.  If any subsystem quiesce fails, the
+ * sticky failure and long-term reference are retained.
+ */
+int ksu_lifecycle_rollback_init(struct ksu_lifecycle_status *status)
+{
+    unsigned int order[KSU_MAX_SUBSYSTEMS];
+    unsigned int order_count = 0;
+    unsigned int i;
+    int ret;
+
+    mutex_lock(&ksu_lifecycle_txn_mutex);
+    mutex_lock(&ksu_lifecycle_mutex);
+    if (!ksu_initialized) {
+        ksu_last_error = -ENODEV;
+        ksu_fill_status_locked(status);
+        mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
+        return -ENODEV;
+    }
+
+    ret = ksu_lifecycle_order_locked(order, &order_count, true);
+    if (ret) {
+        ksu_global_state = KSU_LIFECYCLE_QUIESCE_FAILED;
+        ksu_last_error = ret;
+        ksu_fill_status_locked(status);
+        mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
+        return ret;
+    }
+
+    ksu_global_state = KSU_LIFECYCLE_QUIESCING;
+    ksu_last_error = 0;
+    mutex_unlock(&ksu_lifecycle_mutex);
+
+    for (i = 0; i < order_count; i++) {
+        unsigned int idx = order[i];
+        const struct ksu_subsystem *sub;
+        enum ksu_subsystem_state state;
+
+        mutex_lock(&ksu_lifecycle_mutex);
+        sub = ksu_subsystems[idx];
+        state = ksu_sub_state[idx];
+        if (state == KSU_SUBSYSTEM_QUIESCED || state == KSU_SUBSYSTEM_RELEASED) {
+            mutex_unlock(&ksu_lifecycle_mutex);
+            continue;
+        }
+        ksu_sub_state[idx] = KSU_SUBSYSTEM_QUIESCING;
+        mutex_unlock(&ksu_lifecycle_mutex);
+
+        ret = sub->quiesce();
+
+        mutex_lock(&ksu_lifecycle_mutex);
+        if (ret) {
+            ksu_sub_state[idx] = KSU_SUBSYSTEM_FAILED;
+            ksu_global_state = KSU_LIFECYCLE_QUIESCE_FAILED;
+            ksu_failed_subsystem = idx;
+            ksu_last_error = ret;
+            pr_emerg("lifecycle: init rollback quiesce failed at %s: %d\n", sub->name, ret);
+            ksu_fill_status_locked(status);
+            mutex_unlock(&ksu_lifecycle_mutex);
+            mutex_unlock(&ksu_lifecycle_txn_mutex);
+            return ret;
+        }
+        ksu_sub_state[idx] = KSU_SUBSYSTEM_QUIESCED;
+        mutex_unlock(&ksu_lifecycle_mutex);
+    }
+
+    mutex_lock(&ksu_lifecycle_mutex);
+    ksu_global_state = KSU_LIFECYCLE_QUIESCED;
+    ksu_failed_subsystem = 0xffffffffU;
+    ksu_last_error = 0;
+    /* Proven rollback: clear sticky failure only after every registered
+     * subsystem returned success from quiesce(). */
+    ksu_registration_failed = false;
+    ksu_registration_error = 0;
+    ksu_registration_failed_name = NULL;
+    ksu_fill_status_locked(status);
+    mutex_unlock(&ksu_lifecycle_mutex);
+    mutex_unlock(&ksu_lifecycle_txn_mutex);
+    pr_info("lifecycle: init rollback quiesced all registered subsystems\n");
     return 0;
 }
 
@@ -293,46 +493,86 @@ void ksu_lifecycle_release_all(void)
     unsigned int i;
     int ret;
 
+    mutex_lock(&ksu_lifecycle_txn_mutex);
     mutex_lock(&ksu_lifecycle_mutex);
     if (!ksu_initialized || ksu_released) {
         mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
         return;
     }
     if (ksu_global_state != KSU_LIFECYCLE_QUIESCED) {
         pr_emerg("lifecycle: release refused, state is not QUIESCED (%u)\n", ksu_global_state);
         mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
+        return;
+    }
+
+    /*
+     * Precheck the complete table before releasing anything.  A release must
+     * never partially run and then discover a subsystem that is not QUIESCED.
+     */
+    for (i = 0; i < ksu_subsystem_count; i++) {
+        if (ksu_sub_state[i] != KSU_SUBSYSTEM_QUIESCED &&
+            ksu_sub_state[i] != KSU_SUBSYSTEM_RELEASED) {
+            pr_emerg("lifecycle: release refused: %s is in state %u, not QUIESCED\n",
+                     ksu_subsystems[i]->name, ksu_sub_state[i]);
+            mutex_unlock(&ksu_lifecycle_mutex);
+            mutex_unlock(&ksu_lifecycle_txn_mutex);
+            return;
+        }
+    }
+
+    /*
+     * Missing dependencies are allowed here only because release_all() runs
+     * after every registered subsystem is QUIESCED.  The only path that can
+     * reach QUIESCED with an incomplete graph is the proven init rollback,
+     * where a missing provider never registered and never published an entry.
+     */
+    ret = ksu_lifecycle_order_locked(order, &order_count, true);
+    if (ret) {
+        pr_emerg("lifecycle: release order failed: %d\n", ret);
+        mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
         return;
     }
 
     ksu_global_state = KSU_LIFECYCLE_RELEASING;
-    ret = ksu_lifecycle_order_locked(order, &order_count);
-    if (ret) {
-        pr_emerg("lifecycle: release order failed: %d\n", ret);
-        mutex_unlock(&ksu_lifecycle_mutex);
-        return;
-    }
+    mutex_unlock(&ksu_lifecycle_mutex);
 
     /* Dependents release before their dependencies, so a dependency stays
-     * alive until every subsystem that can still reference it is released. */
+     * alive until every subsystem that can still reference it is released.
+     * The state lock is dropped around each callback. */
     for (i = 0; i < order_count; i++) {
         unsigned int idx = order[i];
-        const struct ksu_subsystem *sub = ksu_subsystems[idx];
+        const struct ksu_subsystem *sub;
 
-        if (ksu_sub_state[idx] == KSU_SUBSYSTEM_RELEASED)
-            continue;
-        /* Release is only legal after this subsystem itself quiesced. */
-        if (ksu_sub_state[idx] != KSU_SUBSYSTEM_QUIESCED) {
-            pr_emerg("lifecycle: refusing to release %s in state %u\n",
-                     sub->name, ksu_sub_state[idx]);
+        mutex_lock(&ksu_lifecycle_mutex);
+        sub = ksu_subsystems[idx];
+        if (ksu_sub_state[idx] == KSU_SUBSYSTEM_RELEASED) {
+            mutex_unlock(&ksu_lifecycle_mutex);
             continue;
         }
+        if (ksu_sub_state[idx] != KSU_SUBSYSTEM_QUIESCED) {
+            pr_emerg("lifecycle: internal release state mismatch for %s (%u)\n",
+                     sub->name, ksu_sub_state[idx]);
+            mutex_unlock(&ksu_lifecycle_mutex);
+            continue;
+        }
+        mutex_unlock(&ksu_lifecycle_mutex);
+
         if (sub->release)
             sub->release();
+
+        mutex_lock(&ksu_lifecycle_mutex);
         ksu_sub_state[idx] = KSU_SUBSYSTEM_RELEASED;
+        mutex_unlock(&ksu_lifecycle_mutex);
     }
+
+    mutex_lock(&ksu_lifecycle_mutex);
     ksu_released = true;
     /* Keep QUIESCED as the externally visible terminal state. */
     ksu_global_state = KSU_LIFECYCLE_QUIESCED;
     mutex_unlock(&ksu_lifecycle_mutex);
+    mutex_unlock(&ksu_lifecycle_txn_mutex);
     pr_info("lifecycle: release phase completed\n");
 }

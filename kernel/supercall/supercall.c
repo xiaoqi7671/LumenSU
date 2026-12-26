@@ -226,6 +226,15 @@ void __init ksu_supercalls_init(void)
 {
     int rc;
 
+    if (!ksu_supercall_subsystem_registered) {
+        rc = ksu_lifecycle_register(&ksu_supercall_subsystem);
+        if (rc) {
+            pr_emerg("supercall: register lifecycle subsystem failed: %d; refusing hooks\n", rc);
+            return;
+        }
+        ksu_supercall_subsystem_registered = true;
+    }
+
     ksu_supercall_dump_commands();
 
     rc = ksu_permanent_gate_wrap_callback((void *)ksu_install_fd_tw_func, (void *)kfree,
@@ -248,13 +257,6 @@ void __init ksu_supercalls_init(void)
         }
     }
 
-    if (!ksu_supercall_subsystem_registered) {
-        rc = ksu_lifecycle_register(&ksu_supercall_subsystem);
-        if (rc)
-            pr_err("supercall: register lifecycle subsystem failed: %d\n", rc);
-        else
-            ksu_supercall_subsystem_registered = true;
-    }
 }
 
 void ksu_supercalls_exit(void)

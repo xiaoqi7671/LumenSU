@@ -381,78 +381,15 @@ void __init __nocfi ksu_syscall_hook_init(void)
 
 int __exit ksu_syscall_hook_exit(void)
 {
-    int i, failed = 0;
-
-#ifdef CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER
-    int ret;
-    if (x64_sys_call_patch_addr) {
-        ret = ksu_patch_text((void *)x64_sys_call_patch_addr, x64_sys_call_patch_orig_insn,
-                             sizeof(x64_sys_call_patch_orig_insn), KSU_PATCH_TEXT_FLUSH_ICACHE);
-        if (ret) {
-            pr_err("restore x64_sys_call err: %d\n", ret);
-            failed++;
-        }
-    }
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0) && !defined(CONFIG_X86_X32_ABI)
-    if (do_syscall_64_patch_addr) {
-        ret = ksu_patch_text((void *)do_syscall_64_patch_addr, do_syscall_64_orig_insn, sizeof(do_syscall_64_orig_insn),
-                             KSU_PATCH_TEXT_FLUSH_ICACHE);
-        if (ret) {
-            pr_err("restore do_syscall_64 err: %d\n", ret);
-            failed++;
-        }
-    }
-#endif
-#endif
-
-    if (!ksu_syscall_table) {
-        if (failed)
-            return failed;
-        goto clear_state;
-    }
-
-    // Restore all patched syscall table entries while the dispatcher and hook
-    // table remain intact.  Failed entries stay in the tracking list and the
-    // dispatcher state is NOT cleared: a syscall table slot may still point at
-    // module code, so callers must see that the teardown is incomplete.
-    mutex_lock(&hooked_entries_lock);
-    for (i = 0; i < hooked_count;) {
-        int nr = hooked_entries[i].nr;
-        sys_call_ptr_t orig = hooked_entries[i].orig;
-
-        pr_info("restore syscall %d to 0x%lx\n", nr, (unsigned long)orig);
-        if (ksu_patch_text(&ksu_syscall_table[nr], &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
-            pr_err("restore syscall %d failed; keeping tracking entry\n", nr);
-            failed++;
-            i++;
-            continue;
-        }
-        // Remove this restored entry by swapping with the last pending one.
-        hooked_entries[i] = hooked_entries[--hooked_count];
-    }
-    mutex_unlock(&hooked_entries_lock);
-
-    if (failed) {
-        pr_emerg("syscall_hook: %d hook(s) could not be restored; keeping dispatcher state\n", failed);
-        return failed;
-    }
-
-clear_state:
-    // All table entries that pointed into this module have been restored.  The
-    // tracepoint was unregistered and synchronized by the caller, so no new
-    // redirection reaches the dispatcher.  Wait for dispatchers already inside
-    // the function (handlers may sleep) before invalidating syscall_hooks.
-    // NOTE: this count cannot cover a CPU that already loaded the dispatcher
-    // function pointer before table restoration but has not yet entered it;
-    // stop_machine() does not provide that guarantee.  Do not treat this wait
-    // as proof that all post-restore callers are gone.
-    wait_event(ksu_dispatcher_wq, atomic_read(&ksu_dispatcher_active) == 0);
-    memset(syscall_hooks, 0, sizeof(syscall_hooks));
-    ksu_dispatcher_nr = -1;
-
-    pr_info("all syscall hooks restored\n");
-    return 0;
+    /*
+     * x86_64 still dispatches through module text and tracks only calls that
+     * already entered the dispatcher.  That counter cannot cover a CPU that
+     * loaded the dispatcher pointer before table restoration.  Never return
+     * success as safe-unload proof; keep all state and let lifecycle fail
+     * closed with the long-term module reference held.
+     */
+    pr_emerg("syscall_hook: x86_64 has no permanent Gate; refusing unsafe unload\n");
+    return -EOPNOTSUPP;
 }
 
 #endif /* __x86_64__ */

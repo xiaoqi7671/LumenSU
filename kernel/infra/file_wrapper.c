@@ -654,6 +654,15 @@ void __init ksu_file_wrapper_init(void)
 {
     int lret;
 
+    if (!ksu_file_wrapper_subsystem_registered) {
+        lret = ksu_lifecycle_register(&ksu_file_wrapper_subsystem);
+        if (lret) {
+            pr_emerg("file_wrapper: register lifecycle subsystem failed: %d; refusing hooks\n", lret);
+            return;
+        }
+        ksu_file_wrapper_subsystem_registered = true;
+    }
+
     if (!ksu_wrapper_open_gate) {
         lret = ksu_permanent_gate_wrap_callback_raw((void *)ksu_wrapper_open, NULL, 0,
                                                     &ksu_wrapper_open_gate);
@@ -673,13 +682,6 @@ void __init ksu_file_wrapper_init(void)
         }
     }
 
-    if (!ksu_file_wrapper_subsystem_registered) {
-        lret = ksu_lifecycle_register(&ksu_file_wrapper_subsystem);
-        if (lret)
-            pr_err("file_wrapper: register lifecycle subsystem failed: %d\n", lret);
-        else
-            ksu_file_wrapper_subsystem_registered = true;
-    }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 16, 0)
     static const struct file_operations tmp = { .owner = THIS_MODULE };

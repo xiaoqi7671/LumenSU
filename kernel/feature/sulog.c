@@ -57,10 +57,11 @@ void __init ksu_sulog_init(void)
 
     if (!ksu_sulog_subsystem_registered) {
         ret = ksu_lifecycle_register(&ksu_sulog_subsystem);
-        if (ret)
-            pr_err("sulog: register lifecycle subsystem failed: %d\n", ret);
-        else
-            ksu_sulog_subsystem_registered = true;
+        if (ret) {
+            pr_emerg("sulog: register lifecycle subsystem failed: %d\n", ret);
+            return;
+        }
+        ksu_sulog_subsystem_registered = true;
     }
 
     ksu_sulog_enabled = false;

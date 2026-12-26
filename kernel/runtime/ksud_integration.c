@@ -17,6 +17,8 @@
 #include <linux/uaccess.h>
 #include <linux/namei.h>
 #include <linux/workqueue.h>
+#include <linux/spinlock.h>
+#include <linux/mutex.h>
 #include <linux/gfp.h>
 #include "core/lifecycle.h"
 #include "hook/permanent_gate.h"
@@ -202,6 +204,10 @@ static bool input_event_registered;
 static bool stop_input_hook_work_inited;
 static bool ksud_subsystem_registered;
 static bool ksud_subsystem_init_done;
+static DEFINE_MUTEX(ksud_input_lock);
+static DEFINE_SPINLOCK(ksud_stop_lock);
+static bool ksud_quiescing;
+static bool input_hook_stopped;
 static ssize_t ksu_rc_pos = 0;
 const size_t ksu_rc_len = sizeof(KERNEL_SU_RC) - 1;
 
@@ -689,10 +695,12 @@ static struct kprobe input_event_kp = {
 
 static void do_stop_input_hook(struct work_struct *work)
 {
+    mutex_lock(&ksud_input_lock);
     if (input_event_registered) {
         unregister_kprobe(&input_event_kp);
         input_event_registered = false;
     }
+    mutex_unlock(&ksud_input_lock);
 }
 
 static void stop_init_rc_hook()
@@ -710,25 +718,46 @@ static void stop_init_rc_hook()
 
 void ksu_stop_input_hook_runtime(void)
 {
-    static bool input_hook_stopped = false;
-    if (input_hook_stopped)
-        return;
-    input_hook_stopped = true;
-    if (stop_input_hook_work_inited)
-        schedule_work(&stop_input_hook_work);
+    unsigned long flags;
+    bool scheduled = false;
+
+    /*
+     * Serialize the "quiesce started" publication with queuing the stop work.
+     * schedule_work() runs while holding ksud_stop_lock, so once quiesce has
+     * taken the lock and set ksud_quiescing, no caller can queue a new work
+     * item after cancel_work_sync() finishes.
+     */
+    spin_lock_irqsave(&ksud_stop_lock, flags);
+    if (!ksud_quiescing && !input_hook_stopped) {
+        input_hook_stopped = true;
+        if (READ_ONCE(stop_input_hook_work_inited)) {
+            schedule_work(&stop_input_hook_work);
+            scheduled = true;
+        }
+    }
+    spin_unlock_irqrestore(&ksud_stop_lock, flags);
+    if (scheduled)
+        pr_info("ksud: queued runtime input hook stop\n");
 }
 
 // ksud: module support
 static int ksu_ksud_quiesce(void)
 {
+    unsigned long flags;
     int ret;
 
-    if (!ksud_subsystem_init_done)
+    /*
+     * Publish quiescing before touching the gate.  After this point no
+     * callback or external caller can queue stop_input_hook_work.
+     */
+    spin_lock_irqsave(&ksud_stop_lock, flags);
+    ksud_quiescing = true;
+    spin_unlock_irqrestore(&ksud_stop_lock, flags);
+
+    if (!READ_ONCE(ksud_subsystem_init_done))
         return 0;
 
-    if (stop_input_hook_work_inited)
-        cancel_work_sync(&stop_input_hook_work);
-
+    /* 1. Close the input_event Gate and drain every admitted callback. */
     if (input_event_gate) {
         ret = ksu_permanent_gate_close_and_drain(input_event_gate, 30000);
         if (ret) {
@@ -736,10 +765,20 @@ static int ksu_ksud_quiesce(void)
             return ret;
         }
     }
+
+    /* 2. No new work can be queued (gate closed, ksud_quiescing set).  Wait
+     *    for any work queued before the gate close; the worker may itself
+     *    unregister the kprobe. */
+    if (READ_ONCE(stop_input_hook_work_inited))
+        cancel_work_sync(&stop_input_hook_work);
+
+    /* 3. Re-check under the same lock as the worker and unregister if needed. */
+    mutex_lock(&ksud_input_lock);
     if (input_event_registered) {
         unregister_kprobe(&input_event_kp);
         input_event_registered = false;
     }
+    mutex_unlock(&ksud_input_lock);
 
     if (read_proxy_gate) {
         ret = ksu_permanent_gate_close_and_drain(read_proxy_gate, 30000);
@@ -756,13 +795,19 @@ static int ksu_ksud_quiesce(void)
         }
     }
 
+    /*
+     * Direct syscall-table hooks must actually be restored.  -ENOENT means
+     * this hook was never installed (or the table is unavailable), which is
+     * safe; -EIO means the slot still points into module text and the slot
+     * tracking entry was kept, so quiesce must fail and stay retryable.
+     */
     ret = ksu_syscall_table_unhook(__NR_read);
-    if (ret && ret != -EIO && ret != -ENOENT) {
+    if (ret && ret != -ENOENT) {
         pr_err("ksud: unhook __NR_read failed: %d\n", ret);
         return ret;
     }
     ret = ksu_syscall_table_unhook(__NR_fstat);
-    if (ret && ret != -EIO && ret != -ENOENT) {
+    if (ret && ret != -ENOENT) {
         pr_err("ksud: unhook __NR_fstat failed: %d\n", ret);
         return ret;
     }
@@ -787,6 +832,15 @@ void __init ksu_ksud_init()
 {
     int ret;
 
+    if (!ksud_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_ksud_subsystem);
+        if (ret) {
+            pr_emerg("ksud: register lifecycle subsystem failed: %d; refusing hooks\n", ret);
+            return;
+        }
+        ksud_subsystem_registered = true;
+    }
+
     ret = ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);
     if (ret)
         pr_err("ksud: hook __NR_read failed: %d\n", ret);
@@ -802,20 +856,14 @@ void __init ksu_ksud_init()
         input_event_kp.pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(input_event_gate);
         ret = register_kprobe(&input_event_kp);
         pr_info("ksud: input_event_kp: %d\n", ret);
+        mutex_lock(&ksud_input_lock);
         input_event_registered = (ret == 0);
+        mutex_unlock(&ksud_input_lock);
     }
 
     INIT_WORK(&stop_input_hook_work, do_stop_input_hook);
-    stop_input_hook_work_inited = true;
-    ksud_subsystem_init_done = true;
-
-    if (!ksud_subsystem_registered) {
-        ret = ksu_lifecycle_register(&ksu_ksud_subsystem);
-        if (ret)
-            pr_err("ksud: register lifecycle subsystem failed: %d\n", ret);
-        else
-            ksud_subsystem_registered = true;
-    }
+    WRITE_ONCE(stop_input_hook_work_inited, true);
+    WRITE_ONCE(ksud_subsystem_init_done, true);
 }
 
 void ksu_ksud_exit(void)

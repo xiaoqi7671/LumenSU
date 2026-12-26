@@ -171,16 +171,30 @@ int __init kernelsu_init(void)
     ksu_syscall_hook_init();
 
     ksu_feature_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_sulog_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_adb_root_init();
     ksu_lsm_hook_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_selinux_hide_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_avc_spoof_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_shell_su_adb_only_init();
 
     ksu_supercalls_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_app_profile_init();
     ksu_extension_init();
+    if (ksu_lifecycle_registration_failed())
+        goto init_registration_failed;
     ksu_extension_register_all();
 
     if (ksu_late_loaded) {
@@ -196,16 +210,27 @@ int __init kernelsu_init(void)
         escape_to_root_for_init();
 
         ksu_allowlist_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
         ksu_load_allow_list();
         ksu_dynamic_manager_load();
 
         ksu_stop_ksud_execve_hook();
         ksu_syscall_hook_manager_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_throne_tracker_init();
-        if (ksu_observer_init())
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
+        if (ksu_observer_init()) {
+            if (ksu_lifecycle_registration_failed())
+                goto init_registration_failed;
             pr_warn("late-load: observer init failed; delayed retry scheduled\n");
+        }
         ksu_file_wrapper_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_boot_completed = true;
         track_throne(false);
@@ -221,16 +246,28 @@ int __init kernelsu_init(void)
 
     } else {
         ksu_syscall_hook_manager_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_allowlist_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_throne_tracker_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_ksud_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_preinit_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
 
         ksu_file_wrapper_init();
+        if (ksu_lifecycle_registration_failed())
+            goto init_registration_failed;
     }
 
 #ifdef MODULE
@@ -239,6 +276,38 @@ int __init kernelsu_init(void)
 #endif
 #endif
     return 0;
+
+init_registration_failed:
+    pr_emerg("lifecycle: registration failed for %s (%d); aborting initialization\n",
+             ksu_lifecycle_registration_failed_name() ?: "<unknown>",
+             ksu_lifecycle_registration_error());
+    {
+        struct ksu_lifecycle_status rollback_status;
+        int init_error = ksu_lifecycle_registration_error() ?: -EINVAL;
+        int rollback_ret = ksu_lifecycle_rollback_init(&rollback_status);
+
+        if (rollback_ret) {
+            /*
+             * The failed registration is sticky and the long-term module
+             * reference is still held.  Returning success keeps the module
+             * resident (and ordinary rmmod returns EBUSY) instead of letting
+             * the loader free a module that may still have published hooks.
+             */
+            pr_emerg("lifecycle: rollback quiesce failed: %d; keeping module loaded fail-closed\n",
+                     rollback_ret);
+            return 0;
+        }
+        /*
+         * Every registered subsystem is quiesced; no unregistered subsystem
+         * published any hook before its registration.  Release private
+         * resources and let the loader unload a clean module.
+         */
+        ksu_lifecycle_release_all();
+        put_cred(ksu_cred);
+        ksu_cred = NULL;
+        ksu_lifecycle_abort_init();
+        return init_error;
+    }
 }
 
 void __exit kernelsu_exit(void)

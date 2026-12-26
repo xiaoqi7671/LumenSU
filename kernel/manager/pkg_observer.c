@@ -187,7 +187,9 @@ int ksu_observer_init(void)
 {
     int ret = 0;
 
-    ksu_observer_register_subsystem();
+    ret = ksu_observer_register_subsystem();
+    if (ret)
+        return ret;
 
     mutex_lock(&ksu_observer_lock);
     if (ksu_observer_ready) {
@@ -316,17 +318,19 @@ static const struct ksu_subsystem ksu_observer_subsystem = {
     .quiesce = ksu_observer_quiesce,
 };
 
-static void ksu_observer_register_subsystem(void)
+static int ksu_observer_register_subsystem(void)
 {
     int ret;
 
     if (ksu_observer_subsystem_registered)
-        return;
+        return 0;
     ret = ksu_lifecycle_register(&ksu_observer_subsystem);
-    if (ret)
-        pr_err("observer: register lifecycle subsystem failed: %d\n", ret);
-    else
-        ksu_observer_subsystem_registered = true;
+    if (ret) {
+        pr_emerg("observer: register lifecycle subsystem failed: %d\n", ret);
+        return ret;
+    }
+    ksu_observer_subsystem_registered = true;
+    return 0;
 }
 
 void ksu_observer_exit(void)

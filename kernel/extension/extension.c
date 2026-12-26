@@ -529,16 +529,17 @@ void __init ksu_extension_init(void)
     int i;
     int ret;
 
-    for (i = 0; i < KSU_EXTENSION_MAX; i++)
-        extension_handlers[i] = NULL;
-
     if (!ksu_extension_subsystem_registered) {
         ret = ksu_lifecycle_register(&ksu_extension_subsystem);
-        if (ret)
-            pr_err("extension: register lifecycle subsystem failed: %d\n", ret);
-        else
-            ksu_extension_subsystem_registered = true;
+        if (ret) {
+            pr_emerg("extension: register lifecycle subsystem failed: %d\n", ret);
+            return;
+        }
+        ksu_extension_subsystem_registered = true;
     }
+
+    for (i = 0; i < KSU_EXTENSION_MAX; i++)
+        extension_handlers[i] = NULL;
 
     /* The apply_forced → register_all ordering is enforced at the
      * apply_forced call site; see extensions_registered. */

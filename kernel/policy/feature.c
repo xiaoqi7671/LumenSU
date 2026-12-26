@@ -317,16 +317,17 @@ void __init ksu_feature_init(void)
     int i;
     int ret;
 
-    for (i = 0; i < KSU_FEATURE_MAX; i++) {
-        feature_handlers[i] = NULL;
-    }
-
     if (!ksu_feature_subsystem_registered) {
         ret = ksu_lifecycle_register(&ksu_feature_subsystem);
-        if (ret)
-            pr_err("feature: register lifecycle subsystem failed: %d\n", ret);
-        else
-            ksu_feature_subsystem_registered = true;
+        if (ret) {
+            pr_emerg("feature: register lifecycle subsystem failed: %d\n", ret);
+            return;
+        }
+        ksu_feature_subsystem_registered = true;
+    }
+
+    for (i = 0; i < KSU_FEATURE_MAX; i++) {
+        feature_handlers[i] = NULL;
     }
 
     pr_info("feature: feature management initialized\n");

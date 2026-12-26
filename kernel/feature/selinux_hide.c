@@ -940,17 +940,20 @@ static const struct ksu_subsystem ksu_selinux_hide_subsystem = {
 
 void __init ksu_selinux_hide_init(void)
 {
-    int ret = ksu_register_feature_handler(&selinux_hide_handler);
+    int ret;
     int lret;
 
-    pr_info("selinux_hide: feature handler register: %d\n", ret);
     if (!sh_subsystem_registered) {
         lret = ksu_lifecycle_register(&ksu_selinux_hide_subsystem);
-        if (lret)
-            pr_err("selinux_hide: register lifecycle subsystem failed: %d\n", lret);
-        else
-            sh_subsystem_registered = true;
+        if (lret) {
+            pr_emerg("selinux_hide: register lifecycle subsystem failed: %d; refusing hooks\n", lret);
+            return;
+        }
+        sh_subsystem_registered = true;
     }
+
+    ret = ksu_register_feature_handler(&selinux_hide_handler);
+    pr_info("selinux_hide: feature handler register: %d\n", ret);
 }
 
 void ksu_selinux_hide_exit(void)
