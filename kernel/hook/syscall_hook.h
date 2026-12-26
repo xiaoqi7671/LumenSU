@@ -49,5 +49,6 @@ int ksu_syscall_table_unhook(int nr);
 
 void ksu_syscall_hook_init(void);
 int ksu_syscall_hook_exit(void);
+int ksu_syscall_hook_quiesce(void);
 
 #endif

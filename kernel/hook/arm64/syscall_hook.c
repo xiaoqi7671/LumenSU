@@ -4,138 +4,238 @@
 
 #include <linux/kallsyms.h>
 #include <linux/atomic.h>
-#include <linux/wait.h>
 #include <linux/mutex.h>
+#include <linux/ptrace.h>
+#include <linux/stddef.h>
 #include <asm/cacheflush.h>
 #include "infra/symbol_resolver.h"
 #include "../patch_memory.h"
+#include "../permanent_gate.h"
 #include "arch.h"
 #include "klog.h" // IWYU pragma: keep
 
 syscall_fn_t *ksu_syscall_table = NULL;
 int ksu_dispatcher_nr = -1;
 
-// Hook registration table — read with READ_ONCE from tracepoint/dispatcher
-// context, written with WRITE_ONCE from init/exit context.
 static ksu_syscall_hook_fn syscall_hooks[__NR_syscalls];
+static bool ksu_syscall_quiesced;
 
-/* In-flight dispatcher count: ksu_syscall_hook_exit waits for this to drain
- * before clearing syscall_hooks, because handlers may sleep. */
-static atomic_t ksu_dispatcher_active = ATOMIC_INIT(0);
-static DECLARE_WAIT_QUEUE_HEAD(ksu_dispatcher_wq);
-
-// Track all hooked syscall entries for restoration.
-// Protected by hooked_entries_lock.
+/* Track all patched syscall entries for restoration.
+ * Each entry owns one permanent Gate; the syscall table always points at the
+ * Gate, never directly at module code. */
 struct syscall_hook_entry {
     int nr;
     syscall_fn_t orig;
+    struct ksu_permanent_gate *gate;
+    bool gate_closed;
 };
 
 static DEFINE_MUTEX(hooked_entries_lock);
 static struct syscall_hook_entry hooked_entries[16];
 static int hooked_count = 0;
+static int ksu_detach_incomplete;
 
-static int patch_syscall_table(int nr, syscall_fn_t fn)
+typedef int (*ksu_kernel_text_fn)(unsigned long addr);
+static ksu_kernel_text_fn ksu_kernel_text_address;
+
+static int __nocfi ksu_gate_validate_kernel_handler(unsigned long addr)
+{
+    unsigned long sym;
+
+    if (!addr)
+        return -EINVAL;
+    if (!ksu_kernel_text_address) {
+        sym = find_kernel_symbol_exact("kernel_text_address");
+        if (sym)
+            ksu_kernel_text_address = (ksu_kernel_text_fn)sym;
+    }
+    if (!ksu_kernel_text_address) {
+        pr_err("syscall_hook: kernel_text_address unresolved; refusing to fallback to 0x%lx\n", addr);
+        return -ENOSYS;
+    }
+    if (!ksu_kernel_text_address(addr)) {
+        pr_err("syscall_hook: original handler 0x%lx is not kernel text; refusing fallback\n", addr);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static int ksu_patch_syscall_slot(int nr, syscall_fn_t fn)
 {
     if (ksu_syscall_table == NULL)
         return -ENOENT;
     if (nr < 0 || nr >= __NR_syscalls)
         return -EINVAL;
+    return ksu_patch_text(&ksu_syscall_table[nr], &fn, sizeof(fn), KSU_PATCH_TEXT_FLUSH_DCACHE);
+}
 
-    pr_info("patch syscall %d, 0x%lx -> 0x%lx\n", nr, (unsigned long)READ_ONCE(ksu_syscall_table[nr]),
-            (unsigned long)fn);
+static struct syscall_hook_entry *ksu_find_entry_locked(int nr)
+{
+    int i;
 
-    if (ksu_patch_text(&ksu_syscall_table[nr], &fn, sizeof(fn), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
-        pr_err("patch syscall %d failed\n", nr);
+    for (i = 0; i < hooked_count; i++) {
+        if (hooked_entries[i].nr == nr)
+            return &hooked_entries[i];
+    }
+    return NULL;
+}
+
+/*
+ * Install one permanent syscall Gate for @nr.  @transparent is set for the
+ * dispatcher slot (the original slot is ni_syscall; a closed Gate must route
+ * redirected calls to their original kernel syscall handler).  Direct hooks
+ * use transparent=false and fall back to the original slot handler.
+ */
+static int ksu_install_syscall_gate_locked(int nr, void *fn, bool transparent,
+                                           syscall_fn_t orig, struct ksu_permanent_gate **gate_out)
+{
+    struct ksu_gate_create_params params;
+    struct ksu_permanent_gate *gate;
+    void *code;
+    int ret;
+
+    memset(&params, 0, sizeof(params));
+    params.type = KSU_GATE_SYSCALL;
+    params.module_handler = fn;
+    params.orig_fn = (void *)orig;
+    params.orig_sys_call_table = ksu_syscall_table;
+    params.orig_slot_handler = (void *)orig;
+    params.dispatcher_nr = (u64)nr;
+    params.nr_syscalls = __NR_syscalls;
+    params.syscallno_offset = offsetof(struct pt_regs, syscallno);
+    params.orig_syscall_offset = offsetof(struct pt_regs, regs[8]);
+    params.flags = transparent ? KSU_GATE_SYSCALL_F_TRANSPARENT : 0;
+
+    ret = ksu_permanent_gate_create(&params, &gate);
+    if (ret) {
+        pr_err("syscall_hook: permanent Gate create for nr=%d failed: %d\n", nr, ret);
+        return ret;
+    }
+    code = ksu_permanent_gate_code(gate);
+    if (!code) {
+        ksu_permanent_gate_close_and_drain(gate, 1000);
         return -EIO;
     }
 
-    return 0;
-}
-
-// Direct syscall table patching: overwrite syscall_table[nr] with fn,
-// save original to *old, and record for restoration at module exit.
-int ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
-{
-    int ret, i;
-    bool found = false;
-
-    if (ksu_syscall_table == NULL)
-        return -ENOENT;
-    if (nr < 0 || nr >= __NR_syscalls) {
-        pr_info("invalid nr: %d\n", nr);
-        return -EINVAL;
-    }
-
-    mutex_lock(&hooked_entries_lock);
-
-    syscall_fn_t orig = READ_ONCE(ksu_syscall_table[nr]);
-
-    for (i = 0; i < hooked_count; i++) {
-        if (hooked_entries[i].nr == nr) {
-            found = true;
-            break;
-        }
-    }
-    if (!found && hooked_count >= ARRAY_SIZE(hooked_entries)) {
-        pr_err("hooked_entries full, cannot hook syscall %d\n", nr);
-        mutex_unlock(&hooked_entries_lock);
-        return -ENOSPC;
-    }
-
-    ret = patch_syscall_table(nr, fn);
+    ret = ksu_patch_syscall_slot(nr, (syscall_fn_t)code);
     if (ret) {
-        mutex_unlock(&hooked_entries_lock);
+        pr_err("syscall_hook: patch nr=%d to permanent Gate failed: %d\n", nr, ret);
+        ksu_permanent_gate_close_and_drain(gate, 1000);
         return ret;
     }
-
-    if (!found) {
-        hooked_entries[hooked_count].nr = nr;
-        hooked_entries[hooked_count].orig = orig;
-        hooked_count++;
-    }
-    if (old)
-        *old = orig;
-
-    mutex_unlock(&hooked_entries_lock);
+    *gate_out = gate;
     return 0;
 }
 
-// Restore syscall_table[nr] to its original value.  Returns 0 only when the
-// table entry was actually restored and removed from the tracking list.
-int ksu_syscall_table_unhook(int nr)
+static int ksu_add_syscall_hook_locked(int nr, void *fn, bool transparent,
+                                       syscall_fn_t *old)
 {
-    int i, ret;
+    struct ksu_permanent_gate *gate = NULL;
+    syscall_fn_t orig;
+    int ret;
 
-    if (ksu_syscall_table == NULL)
+    if (!ksu_syscall_table)
         return -ENOENT;
     if (nr < 0 || nr >= __NR_syscalls)
         return -EINVAL;
+    if (ksu_find_entry_locked(nr)) {
+        pr_warn("syscall_hook: nr=%d already hooked; refusing to replace\n", nr);
+        return -EEXIST;
+    }
+    if (hooked_count >= (int)ARRAY_SIZE(hooked_entries))
+        return -ENOSPC;
+
+    orig = READ_ONCE(ksu_syscall_table[nr]);
+    ret = ksu_gate_validate_kernel_handler((unsigned long)orig);
+    if (ret)
+        return ret;
+    /* Never overwrite an unknown function pointer (including a Gate from a
+     * previous module generation).  Only a validated kernel handler or one of
+     * this module instance's own Gates is acceptable. */
+    ret = ksu_permanent_gate_validate_orig((void *)orig);
+    if (ret)
+        return ret;
+
+    ret = ksu_install_syscall_gate_locked(nr, fn, transparent, orig, &gate);
+    if (ret)
+        return ret;
+
+    hooked_entries[hooked_count].nr = nr;
+    hooked_entries[hooked_count].orig = orig;
+    hooked_entries[hooked_count].gate = gate;
+    hooked_entries[hooked_count].gate_closed = false;
+
+    /* Force Gate fallback's direct-slot meta to the exact original. */
+    if (old)
+        *old = orig;
+    pr_info("syscall_hook: nr=%d hooked through permanent Gate 0x%px\n", nr,
+            ksu_permanent_gate_code(gate));
+    return 0;
+}
+
+int ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
+{
+    int ret;
 
     mutex_lock(&hooked_entries_lock);
-
-    for (i = 0; i < hooked_count; i++) {
-        if (hooked_entries[i].nr == nr) {
-            syscall_fn_t orig = hooked_entries[i].orig;
-
-            ret = patch_syscall_table(nr, orig);
-            if (ret) {
-                pr_err("unhook syscall %d failed: %d; keeping tracking entry\n", nr, ret);
-                mutex_unlock(&hooked_entries_lock);
-                return ret;
-            }
-            // Remove entry by swapping with last
-            hooked_entries[i] = hooked_entries[--hooked_count];
-            mutex_unlock(&hooked_entries_lock);
-            pr_info("unhooked syscall %d\n", nr);
-            return 0;
-        }
+    ret = ksu_add_syscall_hook_locked(nr, (void *)fn, false, old);
+    if (!ret) {
+        if (old)
+            *old = hooked_entries[hooked_count].orig;
+        hooked_count++;
     }
-
     mutex_unlock(&hooked_entries_lock);
-    pr_warn("syscall %d not found in hooked entries\n", nr);
-    return -ENOENT;
+    return ret;
 }
+
+/*
+ * Restore one syscall table slot.  The Gate is already closed and drained
+ * before this runs; if patch_text fails the slot still points at the permanent
+ * closed Gate, never at module code, so this is DETACH_INCOMPLETE and the
+ * tracking entry is retained for diagnostics/retry.
+ */
+static int ksu_restore_syscall_entry_locked(struct syscall_hook_entry *entry)
+{
+    int ret;
+
+    ret = ksu_patch_syscall_slot(entry->nr, entry->orig);
+    if (ret) {
+        ksu_detach_incomplete++;
+        pr_err("syscall_hook: DETACH_INCOMPLETE nr=%d restore failed: %d (slot stays on closed permanent Gate)\n",
+               entry->nr, ret);
+        return ret;
+    }
+    return 0;
+}
+
+int ksu_syscall_table_unhook(int nr)
+{
+    struct syscall_hook_entry *entry;
+    int ret = 0;
+
+    mutex_lock(&hooked_entries_lock);
+    entry = ksu_find_entry_locked(nr);
+    if (!entry) {
+        mutex_unlock(&hooked_entries_lock);
+        return -ENOENT;
+    }
+    if (entry->gate && !entry->gate_closed) {
+        ret = ksu_permanent_gate_close_and_drain(entry->gate, 30000);
+        if (ret) {
+            mutex_unlock(&hooked_entries_lock);
+            return ret;
+        }
+        entry->gate_closed = true;
+    }
+    if (ksu_restore_syscall_entry_locked(entry)) {
+        mutex_unlock(&hooked_entries_lock);
+        return -EIO;
+    }
+    /* Remove by swapping with last. */
+    *entry = hooked_entries[--hooked_count];
+    mutex_unlock(&hooked_entries_lock);
+    pr_info("syscall_hook: unhooked nr=%d\n", nr);
+    return 0;
 }
 
 static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
@@ -147,9 +247,7 @@ static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
         return 0;
 
     ni_syscall = (unsigned long)ksu_resolve_symbol_for_functable_hook("__arm64_sys_ni_syscall");
-
     pr_info("sys_ni_syscall: 0x%lx\n", ni_syscall);
-
     if (!ni_syscall)
         return 0;
 
@@ -159,24 +257,22 @@ static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
             pr_info("ni_syscall %d: %d\n", count, i);
         }
     }
-
     return count;
 }
 
-// Unified dispatcher: reads original NR from x8, dispatches to handler.
-// Validates that syscallno matches our dispatcher slot (i.e. we redirected it),
-// otherwise it's a spurious call — return -ENOSYS.
+/* Unified dispatcher: reads original NR from regs[8], dispatches to handler.
+ * Only entered through an OPEN permanent syscall Gate. */
 static long __nocfi ksu_syscall_dispatcher_inner(const struct pt_regs *regs)
 {
+    int orig_nr;
+
     if (regs->syscallno != ksu_dispatcher_nr)
         return -ENOSYS;
 
-    int orig_nr = (int)PT_REGS_ORIG_SYSCALL(regs);
-
+    orig_nr = (int)PT_REGS_ORIG_SYSCALL(regs);
     if (regs->syscallno == orig_nr)
         return -ENOSYS;
 
-    // Restore registers to original state before dispatching
     ((struct pt_regs *)regs)->syscallno = orig_nr;
     PT_REGS_ORIG_SYSCALL((struct pt_regs *)regs) = orig_nr;
 
@@ -185,23 +281,14 @@ static long __nocfi ksu_syscall_dispatcher_inner(const struct pt_regs *regs)
         if (likely(fn))
             return fn(orig_nr, regs);
     }
-
     return -ENOSYS;
 }
 
 static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
 {
-    long ret;
-
-    atomic_inc(&ksu_dispatcher_active);
-    ret = ksu_syscall_dispatcher_inner(regs);
-    if (atomic_dec_and_test(&ksu_dispatcher_active))
-        wake_up_all(&ksu_dispatcher_wq);
-    return ret;
+    return ksu_syscall_dispatcher_inner(regs);
 }
 
-// Register a handler into the dispatcher's routing table.
-// Does not modify the syscall table — the dispatcher slot is shared by all hooks.
 int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
 {
     if (nr < 0 || nr >= __NR_syscalls)
@@ -215,14 +302,11 @@ int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
     return 0;
 }
 
-// Remove a handler from the dispatcher's routing table.
-// The syscall table is not touched — only the dispatcher stops routing this nr.
 void ksu_unregister_syscall_hook(int nr)
 {
     if (nr < 0 || nr >= __NR_syscalls)
         return;
     WRITE_ONCE(syscall_hooks[nr], NULL);
-    pr_info("unregistered syscall hook for nr=%d\n", nr);
 }
 
 bool ksu_has_syscall_hook(int nr)
@@ -235,80 +319,113 @@ bool ksu_has_syscall_hook(int nr)
 void __init ksu_syscall_hook_init(void)
 {
     int ni_slot, ret;
+    syscall_fn_t orig;
 
     memset(syscall_hooks, 0, sizeof(syscall_hooks));
+    ksu_syscall_quiesced = false;
+    ksu_detach_incomplete = 0;
+    ksu_dispatcher_nr = -1;
 
     ksu_syscall_table = (syscall_fn_t *)ksu_resolve_symbol_for_functable_hook("sys_call_table");
     pr_info("sys_call_table=0x%lx", (unsigned long)ksu_syscall_table);
-
     if (!ksu_syscall_table)
         return;
 
-    // Find one ni_syscall slot for the dispatcher
     if (ksu_find_ni_syscall_slots(&ni_slot, 1) < 1) {
         pr_err("failed to find ni_syscall slot for dispatcher\n");
         return;
     }
 
-    ret = ksu_syscall_table_hook(ni_slot, (syscall_fn_t)ksu_syscall_dispatcher, NULL);
+    mutex_lock(&hooked_entries_lock);
+    orig = READ_ONCE(ksu_syscall_table[ni_slot]);
+    ret = ksu_gate_validate_kernel_handler((unsigned long)orig);
     if (ret) {
-        pr_err("failed to install syscall dispatcher at slot %d: %d\n", ni_slot, ret);
-        ksu_dispatcher_nr = -1;
+        mutex_unlock(&hooked_entries_lock);
+        pr_err("syscall_hook: ni_slot original validation failed: %d\n", ret);
         return;
     }
-    ksu_dispatcher_nr = ni_slot;
-    pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
-}
-
-int __exit ksu_syscall_hook_exit(void)
-{
-    int i, failed = 0;
-
-    if (!ksu_syscall_table)
-        goto clear_state;
-
-    // Restore all patched syscall table entries while the dispatcher and hook
-    // table remain intact.  Failed entries stay in the tracking list and the
-    // dispatcher state is NOT cleared: a syscall table slot may still point at
-    // module code, so callers must see that the teardown is incomplete.
-    mutex_lock(&hooked_entries_lock);
-    for (i = 0; i < hooked_count;) {
-        int nr = hooked_entries[i].nr;
-        syscall_fn_t orig = hooked_entries[i].orig;
-
-        pr_info("restore syscall %d to 0x%lx\n", nr, (unsigned long)orig);
-        if (ksu_patch_text(&ksu_syscall_table[nr], &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
-            pr_err("restore syscall %d failed; keeping tracking entry\n", nr);
-            failed++;
-            i++;
-            continue;
-        }
-        // Remove this restored entry by swapping with the last pending one.
-        hooked_entries[i] = hooked_entries[--hooked_count];
+    ret = ksu_add_syscall_hook_locked(ni_slot, (void *)ksu_syscall_dispatcher, true, NULL);
+    if (ret) {
+        mutex_unlock(&hooked_entries_lock);
+        pr_err("syscall_hook: permanent dispatcher Gate install failed: %d\n", ret);
+        return;
     }
+    hooked_count++;
     mutex_unlock(&hooked_entries_lock);
 
-    if (failed) {
-        pr_emerg("syscall_hook: %d syscall table hook(s) could not be restored; keeping dispatcher state\n",
-                 failed);
-        return failed;
+    ksu_dispatcher_nr = ni_slot;
+    pr_info("dispatcher installed at slot %d behind permanent Gate\n", ksu_dispatcher_nr);
+}
+
+/*
+ * Quiesce the syscall subsystem:
+ *  1. close every permanent Gate and drain already-admitted module calls;
+ *  2. only after all gates are closed/drained, clear routing table and
+ *     dispatcher slot number (no module dispatcher can run anymore);
+ *  3. attempt slot restoration.  Failure leaves the slot on the closed
+ *     permanent Gate and is reported as DETACH_INCOMPLETE, never as module code
+ *     still reachable.
+ * The caller must have stopped and synchronized the sys_enter tracepoint first.
+ */
+int ksu_syscall_hook_quiesce(void)
+{
+    int i, errors = 0;
+
+    if (ksu_syscall_quiesced)
+        return 0;
+
+    mutex_lock(&hooked_entries_lock);
+    for (i = 0; i < hooked_count; i++) {
+        struct syscall_hook_entry *e = &hooked_entries[i];
+        int ret;
+
+        if (!e->gate || e->gate_closed)
+            continue;
+        ret = ksu_permanent_gate_close_and_drain(e->gate, 30000);
+        if (ret) {
+            pr_err("syscall_hook: drain failed nr=%d: %d; keeping dispatcher/routing\n",
+                   e->nr, ret);
+            errors++;
+            continue;
+        }
+        e->gate_closed = true;
+    }
+    if (errors) {
+        /* Skip any not-yet-closed entries on retry?  They remain open but
+         * tracepoint is already stopped; retry closes them again. */
+        mutex_unlock(&hooked_entries_lock);
+        return -ETIMEDOUT;
     }
 
-clear_state:
-    // All table entries that pointed into this module have been restored.  The
-    // tracepoint was unregistered and synchronized by the caller, so no new
-    // redirection reaches the dispatcher.  Wait for dispatchers already inside
-    // the function (handlers may sleep) before invalidating syscall_hooks.
-    // NOTE: this count cannot cover a CPU that already loaded the dispatcher
-    // function pointer before table restoration but has not yet entered it;
-    // stop_machine() does not provide that guarantee.  Do not treat this wait
-    // as proof that all post-restore callers are gone.
-    wait_event(ksu_dispatcher_wq, atomic_read(&ksu_dispatcher_active) == 0);
+    /* All gates closed + drained: no module dispatcher can execute. */
     memset(syscall_hooks, 0, sizeof(syscall_hooks));
     ksu_dispatcher_nr = -1;
 
-    pr_info("all syscall hooks restored\n");
+    for (i = 0; i < hooked_count;) {
+        struct syscall_hook_entry *e = &hooked_entries[i];
+
+        if (ksu_restore_syscall_entry_locked(e)) {
+            /* Keep tracking entry; slot is on permanent closed Gate. */
+            i++;
+            continue;
+        }
+        *e = hooked_entries[--hooked_count];
+    }
+    mutex_unlock(&hooked_entries_lock);
+
+    ksu_syscall_quiesced = true;
+    if (ksu_detach_incomplete)
+        pr_warn("syscall_hook: quiesced with %d DETACH_INCOMPLETE slot(s); permanent fallback active\n",
+                ksu_detach_incomplete);
+    else
+        pr_info("syscall_hook: quiesced, all slots restored\n");
     return 0;
+}
+
+/* Compatibility wrapper; lifecycle calls ksu_syscall_hook_quiesce directly. */
+int ksu_syscall_hook_exit(void)
+{
+    return ksu_syscall_hook_quiesce();
 }
 
 #endif /* __aarch64__ */

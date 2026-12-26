@@ -19,14 +19,19 @@
 #include "hook/setuid_hook.h"
 #include "hook/syscall_hook.h"
 #include "hook/syscall_event_bridge.h"
+#include "core/lifecycle.h"
 #if defined(__riscv)
 #include "hook/riscv64/syscall_regs.h"
 #endif
 
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+static bool ksu_hook_manager_accepting;
+
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 {
+    if (!READ_ONCE(ksu_hook_manager_accepting))
+        return;
     if (!ksu_task_marked(current))
         return;
 
@@ -234,8 +239,87 @@ static void __init ksu_register_sys_enter(void)
 }
 #endif
 
+static bool ksu_hook_manager_quiesced;
+
+static int ksu_syscall_hook_manager_quiesce(void)
+{
+    int failures = 0;
+
+    if (ksu_hook_manager_quiesced)
+        return 0;
+
+    pr_info("hook_manager: quiesce\n");
+
+    /*
+     * 1. Stop new redirection and synchronize the tracepoint callback so no
+     *    CPU can be inside ksu_sys_enter_handler after this point.
+     */
+    WRITE_ONCE(ksu_hook_manager_accepting, false);
+    smp_mb();
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+    if (sys_enter_registered) {
+        remove_tp_probes();
+        unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
+        tracepoint_synchronize_unregister();
+        ksu_unmark_all_process();
+        sys_enter_registered = false;
+        pr_info("hook_manager: sys_enter tracepoint unregistered\n");
+    }
+#endif
+
+    /*
+     * 2. Close permanent syscall Gates and drain admitted dispatcher calls.
+     *    A CPU that passed the tracepoint before unregister but has not yet
+     *    entered the dispatcher slot is handled by the Gate's permanent
+     *    fallback after close (or is counted if it entered before close).
+     *    Routing table/sucompat dependencies stay alive until this succeeds.
+     */
+#if defined(__aarch64__)
+    failures += ksu_syscall_hook_quiesce() ? 1 : 0;
+    if (failures) {
+        pr_emerg("hook_manager: syscall Gate drain failed; keeping routing and dependencies\n");
+        return failures;
+    }
+#else
+    failures += ksu_syscall_hook_exit() ? 1 : 0;
+    if (failures) {
+        pr_emerg("hook_manager: legacy syscall exit failed; keeping dependencies\n");
+        return failures;
+    }
+#endif
+
+    /* 3. No module dispatcher can execute now; drop routing and hook deps. */
+    ksu_unregister_syscall_hook(__NR_setresuid);
+    ksu_unregister_syscall_hook(__NR_execve);
+    ksu_unregister_syscall_hook(__NR_execveat);
+    ksu_unregister_syscall_hook(__NR_newfstatat);
+    ksu_unregister_syscall_hook(__NR_faccessat);
+
+    ksu_sucompat_exit();
+    failures += ksu_setuid_hook_exit();
+    if (failures) {
+        pr_emerg("hook_manager: %d dependency quiesce failure(s); keeping module reference path failed\n",
+                 failures);
+        return failures;
+    }
+    ksu_hook_manager_quiesced = true;
+    pr_info("hook_manager: QUIESCED\n");
+    return 0;
+}
+
+static const char *const ksu_syscall_manager_deps[] = { "mount_hide" };
+
+static const struct ksu_subsystem ksu_syscall_manager_subsystem = {
+    .name = "syscall",
+    .deps = ksu_syscall_manager_deps,
+    .nr_deps = ARRAY_SIZE(ksu_syscall_manager_deps),
+    .quiesce = ksu_syscall_hook_manager_quiesce,
+};
+
 void __init ksu_syscall_hook_manager_init(void)
 {
+    int ret;
+
     pr_info("hook_manager: ksu_hook_manager_init called\n");
 
     // Register syscall hooks via dispatcher
@@ -246,49 +330,20 @@ void __init ksu_syscall_hook_manager_init(void)
     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
 
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+    WRITE_ONCE(ksu_hook_manager_accepting, true);
+    smp_mb();
     ksu_register_sys_enter();
 #endif
 
     ksu_setuid_hook_init();
     ksu_sucompat_init();
+
+    ret = ksu_lifecycle_register(&ksu_syscall_manager_subsystem);
+    if (ret)
+        pr_emerg("hook_manager: lifecycle registration failed: %d\n", ret);
 }
 
 int __exit ksu_syscall_hook_manager_exit(void)
 {
-    int failures = 0;
-
-    pr_info("hook_manager: ksu_hook_manager_exit called\n");
-#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
-    if (sys_enter_registered) {
-        remove_tp_probes();
-        unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
-        tracepoint_synchronize_unregister();
-        ksu_unmark_all_process();
-        pr_info("hook_manager: sys_enter tracepoint unregistered\n");
-    }
-#endif
-
-    {
-        int syscall_failures = ksu_syscall_hook_exit();
-
-        failures += syscall_failures;
-        if (syscall_failures) {
-            // A syscall table slot still points at the dispatcher.  Keep the
-            // routing entries valid for any invocation that is still in flight.
-            pr_emerg("hook_manager: skipping syscall routing cleanup after %d restore failure(s)\n",
-                     syscall_failures);
-        } else {
-            ksu_unregister_syscall_hook(__NR_setresuid);
-            ksu_unregister_syscall_hook(__NR_execve);
-            ksu_unregister_syscall_hook(__NR_execveat);
-            ksu_unregister_syscall_hook(__NR_newfstatat);
-            ksu_unregister_syscall_hook(__NR_faccessat);
-        }
-    }
-
-    ksu_sucompat_exit();
-    failures += ksu_setuid_hook_exit();
-    if (failures)
-        pr_emerg("hook_manager: %d hook slot(s) still point into this module\n", failures);
-    return failures;
+    return ksu_syscall_hook_manager_quiesce();
 }
