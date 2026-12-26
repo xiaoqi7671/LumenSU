@@ -7,9 +7,14 @@
 #include <linux/slab.h>
 #include <linux/rculist.h>
 #include <linux/task_work.h>
+#include <linux/workqueue.h>
+#include <linux/errno.h>
+#include <linux/jiffies.h>
+#include <linux/mutex.h>
 #include <linux/version.h>
 #include "klog.h" // IWYU pragma: keep
 #include "manager/throne_tracker.h"
+#include "manager/manager_observer.h"
 
 // Older kernels use a boolean task_work notification argument.
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) && !defined(TWA_RESUME)
@@ -27,6 +32,17 @@ struct watch_dir {
 };
 
 static struct fsnotify_group *g;
+static DEFINE_MUTEX(ksu_observer_lock);
+static bool ksu_observer_ready;
+static bool ksu_observer_had_failure;
+static bool ksu_observer_exiting;
+static unsigned int ksu_observer_retries;
+
+#define KSU_OBSERVER_MAX_RETRIES 6
+#define KSU_OBSERVER_RETRY_DELAY (2 * HZ)
+
+static void ksu_observer_retry_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(ksu_observer_retry_work, ksu_observer_retry_work_fn);
 
 static void ksu_track_throne_tw_func(struct callback_head *cb)
 {
@@ -119,6 +135,7 @@ static int watch_one_dir(struct watch_dir *wd)
     if (ret) {
         pr_err("Add mark failed for %s (%d)\n", wd->path, ret);
         path_put(&wd->kpath);
+        memset(&wd->kpath, 0, sizeof(wd->kpath));
         iput(wd->inode);
         wd->inode = NULL;
         return ret;
@@ -146,27 +163,103 @@ static void unwatch_one_dir(struct watch_dir *wd)
 
 static struct watch_dir g_watch = { .path = "/data/system", .mask = MASK_SYSTEM };
 
+static void ksu_observer_retry_work_fn(struct work_struct *work)
+{
+    int ret = ksu_observer_init();
+
+    if (ret)
+        pr_warn("observer retry failed: %d\n", ret);
+}
+
 int ksu_observer_init(void)
 {
     int ret = 0;
+
+    mutex_lock(&ksu_observer_lock);
+    if (ksu_observer_ready) {
+        mutex_unlock(&ksu_observer_lock);
+        return 0;
+    }
+    if (ksu_observer_exiting) {
+        mutex_unlock(&ksu_observer_lock);
+        return -ESHUTDOWN;
+    }
+
+    /* A previous attempt may have left an empty group on a retry path. */
+    if (g) {
+        fsnotify_destroy_group(g);
+        g = NULL;
+    }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
     g = fsnotify_alloc_group(&ksu_ops, 0);
 #else
     g = fsnotify_alloc_group(&ksu_ops);
 #endif
-    if (IS_ERR(g))
-        return PTR_ERR(g);
+    if (IS_ERR(g)) {
+        ret = PTR_ERR(g);
+        g = NULL;
+        goto fail;
+    }
 
     ret = watch_one_dir(&g_watch);
+    if (ret) {
+        pr_err("observer init failed: watch %s: %d\n", g_watch.path, ret);
+        fsnotify_destroy_group(g);
+        g = NULL;
+        goto fail;
+    }
+
+    ksu_observer_ready = true;
+    if (ksu_observer_had_failure) {
+        ksu_observer_had_failure = false;
+        ksu_observer_retries = 0;
+        mutex_unlock(&ksu_observer_lock);
+        /* Reconcile manager identity for events missed while watching was down. */
+        pr_info("observer recovered; refreshing manager identity\n");
+        track_throne(false);
+        return 0;
+    }
+    mutex_unlock(&ksu_observer_lock);
     pr_info("observer init done\n");
     return 0;
+
+fail:
+    ksu_observer_had_failure = true;
+    if (ksu_observer_retries < KSU_OBSERVER_MAX_RETRIES) {
+        ksu_observer_retries++;
+        pr_warn("observer retry %u/%u scheduled in %u ms\n", ksu_observer_retries,
+                KSU_OBSERVER_MAX_RETRIES, jiffies_to_msecs(KSU_OBSERVER_RETRY_DELAY));
+        schedule_delayed_work(&ksu_observer_retry_work, KSU_OBSERVER_RETRY_DELAY);
+    } else {
+        pr_err("observer init failed after %u retries; manager UID events will not be observed\n",
+               KSU_OBSERVER_MAX_RETRIES);
+    }
+    mutex_unlock(&ksu_observer_lock);
+    return ret;
 }
 
 void __exit ksu_observer_exit(void)
 {
-    unwatch_one_dir(&g_watch);
-    // Wait for mark callbacks before module code is freed.
-    fsnotify_destroy_group(g);
+    mutex_lock(&ksu_observer_lock);
+    ksu_observer_exiting = true;
+    mutex_unlock(&ksu_observer_lock);
+
+    cancel_delayed_work_sync(&ksu_observer_retry_work);
+
+    mutex_lock(&ksu_observer_lock);
+    if (ksu_observer_ready) {
+        unwatch_one_dir(&g_watch);
+        // Wait for mark callbacks before module code is freed.
+        if (g) {
+            fsnotify_destroy_group(g);
+            g = NULL;
+        }
+        ksu_observer_ready = false;
+    } else if (g) {
+        fsnotify_destroy_group(g);
+        g = NULL;
+    }
+    mutex_unlock(&ksu_observer_lock);
     pr_info("observer exit done\n");
 }

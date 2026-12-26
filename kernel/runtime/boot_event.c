@@ -26,17 +26,24 @@ void on_post_fs_data(void)
         return;
     }
 
-    done = true;
     pr_info("on_post_fs_data!\n");
 
     ksu_load_allow_list();
     ksu_dynamic_manager_load();
-    ksu_observer_init();
+    /*
+     * ksu_observer_init() schedules its own delayed retry on failure (and
+     * refreshes manager identity once it recovers), so the rest of the
+     * post-fs-data work still completes and is not replayed by a retry.
+     */
+    if (ksu_observer_init())
+        pr_warn("observer init failed; delayed retry scheduled\n");
     // Sanity check for safe mode only needs early-boot input samples.
     ksu_stop_input_hook_runtime();
     ksu_selinux_hide_handle_post_fs_data();
     // retry forced features which failed at second stage
     ksu_feature_apply_forced();
+
+    done = true;
 }
 
 extern void ext4_unregister_sysfs(struct super_block *sb);

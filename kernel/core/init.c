@@ -196,7 +196,8 @@ int __init kernelsu_init(void)
         ksu_syscall_hook_manager_init();
 
         ksu_throne_tracker_init();
-        ksu_observer_init();
+        if (ksu_observer_init())
+            pr_warn("late-load: observer init failed; delayed retry scheduled\n");
         ksu_file_wrapper_init();
 
         ksu_boot_completed = true;
