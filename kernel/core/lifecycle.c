@@ -215,6 +215,16 @@ int ksu_lifecycle_register(const struct ksu_subsystem *subsystem)
     const char *name;
     int ret = 0;
 
+    /*
+     * Serialize registration with prepare/release/rollback transactions.
+     * Lock order is always:
+     *     ksu_lifecycle_txn_mutex -> ksu_lifecycle_mutex
+     * A registration arriving during release waits for the whole release
+     * transaction to finish and then observes its final state; it can never
+     * change the lifecycle state while release callbacks are running.
+     * No lifecycle callback calls ksu_lifecycle_register().
+     */
+    mutex_lock(&ksu_lifecycle_txn_mutex);
     mutex_lock(&ksu_lifecycle_mutex);
     name = (subsystem && subsystem->name) ? subsystem->name : "<invalid>";
 
@@ -275,6 +285,7 @@ int ksu_lifecycle_register(const struct ksu_subsystem *subsystem)
                  name, ret);
     }
     mutex_unlock(&ksu_lifecycle_mutex);
+    mutex_unlock(&ksu_lifecycle_txn_mutex);
     return ret;
 }
 
@@ -615,6 +626,22 @@ void ksu_lifecycle_release_all(void)
     }
 
     mutex_lock(&ksu_lifecycle_mutex);
+    /*
+     * Defensive final commit: registration is serialized by the transaction
+     * lock, but never overwrite a failure state if some other path changed
+     * it while release callbacks ran.  Only commit QUIESCED from RELEASING
+     * with no sticky registration failure.
+     */
+    if (ksu_registration_failed || ksu_global_state != KSU_LIFECYCLE_RELEASING) {
+        pr_emerg("lifecycle: release final state changed (state=%u sticky=%d); refusing QUIESCED commit\n",
+                 ksu_global_state, ksu_registration_failed);
+        if (ksu_registration_failed && ksu_global_state == KSU_LIFECYCLE_RELEASING)
+            ksu_global_state = KSU_LIFECYCLE_QUIESCE_FAILED;
+        ksu_released = true;
+        mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
+        return;
+    }
     ksu_released = true;
     /* Keep QUIESCED as the externally visible terminal state. */
     ksu_global_state = KSU_LIFECYCLE_QUIESCED;
