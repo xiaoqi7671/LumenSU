@@ -28,7 +28,7 @@
         android:name="${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
         android:protectionLevel="signature" />
 
-    <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur,com.sukisu.nova.ai" />
+    <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur,com.lumensu.ai" />
 
     <!-- Android 11 package visibility: needed to resolve the vendor gallery's crop screen. -->
     <queries>
@@ -50,7 +50,7 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
         android:theme="@style/Theme.KernelSU"
-        android:zygotePreloadName="com.sukisu.nova.magica.xblvmqrmabmPreload"
+        android:zygotePreloadName="com.lumensu.magica.xblvmqrmabmPreload"
         tools:targetApi="R">
         <activity
             android:name=".ui.xnbggwhcyumActivity"
@@ -159,48 +159,8 @@
             android:targetActivity=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="false"
-            android:icon="@mipmap/ic_launcher">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-        <!-- 切换图标 -->
-        <activity-alias
-            android:name=".ui.xnbggwhcyumActivityAlias"
-            android:targetActivity=".ui.xnbggwhcyumActivity"
-            android:exported="true"
-            android:enabled="false"
-            android:icon="@mipmap/ic_launcher_alt"
-            android:roundIcon="@mipmap/ic_launcher_alt_round">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-
-        <!-- 切换图标：SukiSU 标志 -->
-        <activity-alias
-            android:name=".ui.xnbggwhcyumActivityAliasLogo"
-            android:targetActivity=".ui.xnbggwhcyumActivity"
-            android:exported="true"
-            android:enabled="false"
-            android:icon="@mipmap/ic_launcher_logo"
-            android:roundIcon="@mipmap/ic_launcher_logo_round">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-
-        <!-- 切换图标：SukiSU 线稿 -->
-        <activity-alias
-            android:name=".ui.xnbggwhcyumActivityAliasZako"
-            android:targetActivity=".ui.xnbggwhcyumActivity"
-            android:exported="true"
-            android:enabled="false"
-            android:icon="@mipmap/ic_launcher_zako"
-            android:roundIcon="@mipmap/ic_launcher_zako_round">
+            android:icon="@mipmap/ic_launcher"
+            android:roundIcon="@mipmap/ic_launcher_round">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -212,43 +172,8 @@
             android:targetActivity=".ui.xnbggwhcyumActivity"
             android:exported="true"
             android:enabled="true"
-            android:icon="@mipmap/ic_launcher_static">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-
-        <activity-alias
-            android:name=".ui.xnbggwhcyumActivityAliasStatic"
-            android:targetActivity=".ui.xnbggwhcyumActivity"
-            android:exported="true"
-            android:enabled="false"
-            android:icon="@mipmap/ic_launcher_alt_static">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-
-        <activity-alias
-            android:name=".ui.xnbggwhcyumActivityAliasLogoStatic"
-            android:targetActivity=".ui.xnbggwhcyumActivity"
-            android:exported="true"
-            android:enabled="false"
-            android:icon="@mipmap/ic_launcher_logo_static">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity-alias>
-
-        <activity-alias
-            android:name=".ui.xnbggwhcyumActivityAliasZakoStatic"
-            android:targetActivity=".ui.xnbggwhcyumActivity"
-            android:exported="true"
-            android:enabled="false"
-            android:icon="@mipmap/ic_launcher_zako_static">
+            android:icon="@mipmap/ic_launcher_static"
+            android:roundIcon="@mipmap/ic_launcher_round">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -316,7 +241,7 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
             <intent-filter>
-                <action android:name="com.sukisu.nova.magica.LAUNCH" />
+                <action android:name="com.lumensu.magica.LAUNCH" />
             </intent-filter>
         </receiver>
     </application>

@@ -80,7 +80,7 @@ private fun kpmConnection(url: String, accept: String): HttpURLConnection {
     connection.connectTimeout = 10_000
     connection.readTimeout = 30_000
     connection.useCaches = false
-    connection.setRequestProperty("User-Agent", "SukiSU-Manager-build")
+    connection.setRequestProperty("User-Agent", "LumenSU-Manager-build")
     connection.setRequestProperty("Accept", accept)
     kpmReleaseToken()?.let { token ->
         if (url.startsWith("https://git.nya.shirkneko.top:20003")) {
@@ -175,8 +175,8 @@ private fun kpmDownload(url: String, target: File): File {
 }
 
 val isPrBuild = project.findProperty("IS_PR_BUILD")?.toString()?.toBoolean() ?: false
-val defaultManagerPackageName = if (isPrBuild) "com.sukisu.nova.pr" else "com.sukisu.nova"
-val defaultManagerName = if (isPrBuild) "SukiSU PR" else "SukiSU Nova"
+val defaultManagerPackageName = if (isPrBuild) "com.lumensu.pr" else "com.lumensu"
+val defaultManagerName = if (isPrBuild) "LumenSU PR" else "LumenSU"
 val managerPackageName = project.findProperty("KSU_PACKAGE_NAME")?.toString() ?: defaultManagerPackageName
 val managerName = project.findProperty("KSU_NAME")?.toString() ?: defaultManagerName
 
@@ -213,7 +213,7 @@ val baseCFlags = listOf(
 val baseCppFlags = baseCFlags + "-fno-rtti"
 
 android {
-    namespace = "com.sukisu.nova"
+    namespace = "com.lumensu"
 
     buildTypes {
         debug {
