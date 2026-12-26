@@ -2,8 +2,9 @@ use crate::sulog;
 use anyhow::{Context, Result, bail};
 use const_format::concatcp;
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use crate::defs;
@@ -32,29 +33,71 @@ fn set_kernel_feature(feature_id: FeatureId, value: u64) -> Result<()> {
     Ok(())
 }
 
+/// Serialize feature/zygisk state changes across ksud processes.  The lock is
+/// held by the returned File and released when it is dropped.
+pub fn lock_feature_state() -> Result<File> {
+    const LOCK_PATH: &str = concatcp!(defs::WORKING_DIR, ".feature.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(LOCK_PATH)
+        .with_context(|| format!("Failed to open feature state lock {LOCK_PATH}"))?;
+
+    loop {
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if ret == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("Failed to lock feature state {LOCK_PATH}"));
+    }
+}
+
 /// Turn `kernel_umount` off and persist it when built-in Zygisk takes over module
 /// unmounting.  Built-in Zygisk's daemon repeats this at startup, but doing it here
 /// makes the state consistent before the daemon starts and keeps a stale config from
 /// turning it back on at the next boot.
-pub fn disable_kernel_umount_for_builtin_zygisk() {
+///
+/// Returns an error when the feature exists but cannot be turned off (for example it
+/// is forced on by boot config).  Callers must not treat that as a compatible state.
+pub fn disable_kernel_umount_for_builtin_zygisk() -> Result<()> {
     let id = FeatureId::KernelUmount;
-    if crate::ksucalls::get_feature(id as u32).is_ok_and(|state| state.forced) {
-        log::warn!("built-in zygisk: kernel_umount is forced by boot config; cannot disable it");
-        return;
-    }
-    if let Err(e) = set_kernel_feature(id, 0) {
-        log::warn!("built-in zygisk: failed to disable kernel_umount: {e:#}");
-        return;
-    }
-    match load_binary_config() {
-        Ok(mut features) => {
-            features.insert(id as u32, 0);
-            if let Err(e) = save_binary_config(&features) {
-                log::warn!("built-in zygisk: failed to persist kernel_umount=0: {e:#}");
-            }
+    let state = match crate::ksucalls::get_feature(id as u32) {
+        Ok(state) => state,
+        Err(e) => {
+            log::warn!("built-in zygisk: query kernel_umount failed: {e:#}");
+            return Err(e).context("Failed to query kernel_umount state for built-in Zygisk");
         }
-        Err(e) => log::warn!("built-in zygisk: failed to load feature config: {e:#}"),
+    };
+
+    if !state.supported {
+        log::info!("built-in zygisk: kernel_umount is unsupported; nothing to disable");
+        return Ok(());
     }
+    if state.forced {
+        if state.value == 0 {
+            return Ok(());
+        }
+        bail!(
+            "kernel_umount is forced enabled by boot config; remove force_feature for kernel_umount before enabling built-in Zygisk"
+        );
+    }
+    if state.value != 0 {
+        set_kernel_feature(id, 0).context("Failed to disable kernel_umount for built-in Zygisk")?;
+    }
+
+    // Persist 0 even if the live value was already 0, so an old saved config cannot
+    // turn kernel_umount back on at the next boot.
+    let mut features = load_binary_config().context("Failed to load feature config for built-in Zygisk")?;
+    if features.get(&(id as u32)) != Some(&0) {
+        features.insert(id as u32, 0);
+        save_binary_config(&features).context("Failed to persist kernel_umount=0 for built-in Zygisk")?;
+    }
+    Ok(())
 }
 
 fn is_forced(id: u32) -> bool {

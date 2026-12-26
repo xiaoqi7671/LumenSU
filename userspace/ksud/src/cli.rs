@@ -1487,14 +1487,23 @@ pub fn run() -> Result<()> {
                     crate::feature::get_feature(&id)
                 }
             }
-            Feature::Set { id, value } => crate::feature::set_feature(&id, value),
+            Feature::Set { id, value } => {
+                let _lock = crate::feature::lock_feature_state()?;
+                crate::feature::set_feature(&id, value)
+            }
             Feature::List => {
                 crate::feature::list_features();
                 Ok(())
             }
             Feature::Check { id } => crate::feature::check_feature(&id),
-            Feature::Load => crate::feature::load_config_and_apply(),
-            Feature::Save => crate::feature::save_config(),
+            Feature::Load => {
+                let _lock = crate::feature::lock_feature_state()?;
+                crate::feature::load_config_and_apply()
+            }
+            Feature::Save => {
+                let _lock = crate::feature::lock_feature_state()?;
+                crate::feature::save_config()
+            }
         },
         Commands::Extension { command } => match command {
             Extension::VersionSpoof { command } => match command {
@@ -1535,11 +1544,13 @@ pub fn run() -> Result<()> {
             ZygiskCommand::On => {
                 // The flag alone would only count from the next boot; turning it on also
                 // hands the running system over.
+                let _lock = crate::feature::lock_feature_state()?;
                 crate::builtin_zygisk::switch_to(crate::builtin_zygisk::BUILTIN_TARGET)?;
                 println!("true");
                 Ok(())
             }
             ZygiskCommand::Off => {
+                let _lock = crate::feature::lock_feature_state()?;
                 crate::builtin_zygisk::disable()?;
                 println!("true");
                 Ok(())
@@ -1599,6 +1610,7 @@ pub fn run() -> Result<()> {
                 Ok(())
             }
             ZygiskCommand::Switch { target } => {
+                let _lock = crate::feature::lock_feature_state()?;
                 crate::builtin_zygisk::switch_to(&target)?;
                 println!("true");
                 Ok(())
