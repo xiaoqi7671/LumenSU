@@ -258,31 +258,51 @@ static inline int remove_tp_probes(void)
 }
 #endif
 
-static void __init ksu_register_sys_enter(void)
+static int __init ksu_register_sys_enter(void)
 {
     int ret;
+    int cleanup_ret;
 
     init_tp_probes();
     ksu_mark_running_process();
     ret = ksu_permanent_gate_wrap_callback((void *)ksu_sys_enter_handler, NULL, &ksu_sys_enter_gate);
     if (ret) {
         pr_err("hook_manager: failed to create sys_enter gate: %d\n", ret);
-        remove_tp_probes();
+        cleanup_ret = remove_tp_probes();
         ksu_unmark_all_process();
-        return;
+        return cleanup_ret ? cleanup_ret : ret;
     }
     ksu_sys_enter_callback = ksu_permanent_gate_code(ksu_sys_enter_gate);
     ret = register_trace_prio_sys_enter(ksu_sys_enter_callback, NULL, INT_MIN);
     if (ret) {
         pr_err("hook_manager: failed to register sys_enter tracepoint: %d\n", ret);
-        remove_tp_probes();
+        /*
+         * The Gate was created but never published to the tracepoint.  Close
+         * and drain it so its handler no longer points at module code; the
+         * permanent Gate page itself remains owned by permanent_gate (it is
+         * never freed).  The registered lifecycle descriptor owns any further
+         * cleanup through quiesce on rollback.
+         */
+        cleanup_ret = ksu_permanent_gate_close_and_drain(ksu_sys_enter_gate, 30000);
+        if (cleanup_ret) {
+            pr_emerg("hook_manager: failed to close unpublished sys_enter gate: %d\n",
+                     cleanup_ret);
+        } else {
+            ksu_sys_enter_callback = NULL;
+        }
+        {
+            int tp_ret = remove_tp_probes();
+            if (!cleanup_ret)
+                cleanup_ret = tp_ret;
+        }
         ksu_unmark_all_process();
-        return;
+        return cleanup_ret ? cleanup_ret : ret;
     }
 
     sys_enter_registered = true;
     start_tp_tracking();
     pr_info("hook_manager: sys_enter tracepoint registered\n");
+    return 0;
 }
 #endif
 
@@ -450,7 +470,11 @@ int __init ksu_syscall_hook_manager_init(void)
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
     WRITE_ONCE(ksu_hook_manager_accepting, true);
     smp_mb();
-    ksu_register_sys_enter();
+    ret = ksu_register_sys_enter();
+    if (ret) {
+        pr_emerg("hook_manager: sys_enter registration failed: %d; aborting syscall hooks\n", ret);
+        return ret;
+    }
 #endif
 
     ksu_sucompat_init();

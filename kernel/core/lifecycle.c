@@ -224,11 +224,35 @@ int ksu_lifecycle_register(const struct ksu_subsystem *subsystem)
         ret = -ENODEV;
     } else if (ksu_global_state == KSU_LIFECYCLE_QUIESCED ||
                ksu_global_state == KSU_LIFECYCLE_RELEASING) {
-        /* Subsystem registration after quiesce/release is forbidden: any
-         * newly published entry would have no remaining quiesce phase. */
+        /*
+         * Subsystem registration after quiesce/release is forbidden: any
+         * newly published entry would have no remaining quiesce phase.
+         *
+         * The long-term module reference was normally dropped when we entered
+         * QUIESCED.  This rejection immediately creates a sticky failure, so
+         * re-acquire the reference here (under the same state lock that owns
+         * ksu_long_ref_held) instead of waiting for the next prepare_unload
+         * call; there must be no window with sticky failure set but no
+         * protection against module unload.
+         */
         pr_emerg("lifecycle: refusing registration for %s after quiesce (state %u)\n",
                  name, ksu_global_state);
         ret = -ESHUTDOWN;
+        if (!ksu_long_ref_held) {
+            if (try_module_get(THIS_MODULE)) {
+                ksu_long_ref_held = true;
+                pr_emerg("lifecycle: re-acquired long-term module reference immediately after post-quiesce registration rejection\n");
+            } else {
+                pr_emerg("lifecycle: CRITICAL: failed to re-acquire long-term module reference after post-quiesce registration rejection\n");
+            }
+        }
+        /*
+         * Never let a late sticky failure be masked by the previously
+         * QUIESCED state.  Even if try_module_get failed above, later checks
+         * must not report this module as safely quiesced/unloadable.
+         */
+        ksu_global_state = KSU_LIFECYCLE_QUIESCE_FAILED;
+        ksu_last_error = ret;
     } else if (ksu_global_state != KSU_LIFECYCLE_RUNNING) {
         ret = -EBUSY;
     } else if (ksu_subsystem_count >= KSU_MAX_SUBSYSTEMS) {
