@@ -102,7 +102,6 @@ struct ksu_proc_mounts {
 };
 
 typedef int (*ksu_proc_open_fn)(struct inode *, struct file *);
-typedef int (*ksu_proc_release_fn)(struct inode *, struct file *);
 typedef int (*ksu_show_fn)(struct seq_file *, struct vfsmount *);
 
 static DEFINE_MUTEX(ksu_mount_hide_mutex);
@@ -110,29 +109,24 @@ static bool ksu_mount_hide_enabled __read_mostly = true;
 static bool ksu_mount_hide_running __read_mostly = false;
 static bool ksu_mount_hide_accepting __read_mostly = false;
 
-/* patched .open/.release slots inside the resolved const file_operations (rodata) */
+/* patched .open/.owner slots inside the resolved const file_operations (rodata) */
 static ksu_proc_open_fn *ksu_mounts_open_slot;
 static ksu_proc_open_fn *ksu_mountinfo_open_slot;
 static ksu_proc_open_fn *ksu_mountstats_open_slot;
-static ksu_proc_release_fn *ksu_mounts_release_slot;
-static ksu_proc_release_fn *ksu_mountinfo_release_slot;
-static ksu_proc_release_fn *ksu_mountstats_release_slot;
+static struct module **ksu_mounts_owner_slot;
+static struct module **ksu_mountinfo_owner_slot;
+static struct module **ksu_mountstats_owner_slot;
 
 /* saved originals (called through raw pointers -> callers are __nocfi) */
 static ksu_proc_open_fn ksu_orig_mounts_open;
 static ksu_proc_open_fn ksu_orig_mountinfo_open;
 static ksu_proc_open_fn ksu_orig_mountstats_open;
-static ksu_proc_release_fn ksu_orig_mounts_release;
-static ksu_proc_release_fn ksu_orig_mountinfo_release;
-static ksu_proc_release_fn ksu_orig_mountstats_release;
+static struct module *ksu_orig_mounts_owner;
+static struct module *ksu_orig_mountinfo_owner;
+static struct module *ksu_orig_mountstats_owner;
 static ksu_show_fn ksu_orig_show_vfsmnt;
 static ksu_show_fn ksu_orig_show_mountinfo;
 static ksu_show_fn ksu_orig_show_vfsstat;
-
-/* resolved proc_*_operations pointers, used to route .release to its original */
-static const struct file_operations *ksu_mounts_ops;
-static const struct file_operations *ksu_mountinfo_ops;
-static const struct file_operations *ksu_mountstats_ops;
 
 /*
  * High-confidence markers - substrings that only appear in a rendered mount record
@@ -435,34 +429,22 @@ static bool __nocfi ksu_install_filter(struct file *file, ksu_show_fn expected, 
 }
 
 /*
- * Open shims keep a module reference on every filtered seq_file.  The .show
- * pointer stored in proc_mounts survives restoring proc_*_operations::open, so
- * without this reference rmmod could unmap ksu_show_* while the fd is still
- * readable.  .release drops the reference after the original release ran.
+ * .owner is patched to THIS_MODULE on the three file_operations.  The VFS takes
+ * that reference in fops_get() before calling ->open and drops it with fops_put()
+ * only after ->release returns, so it covers both shims and every filtered
+ * proc_mounts::show call for the whole lifetime of the fd.  That is the same
+ * reference mechanism a regular module file_operations uses; no manual
+ * module_put() happens inside a module callback.
  */
 static int __nocfi ksu_open_filtered(struct inode *inode, struct file *file,
                                      ksu_proc_open_fn orig_open,
                                      ksu_show_fn expected, ksu_show_fn filter)
 {
-    bool held = false;
-    int ret;
+    int ret = orig_open(inode, file);
 
-    if (READ_ONCE(ksu_mount_hide_accepting))
-        held = try_module_get(THIS_MODULE);
-
-    ret = orig_open(inode, file);
-    if (ret) {
-        if (held)
-            module_put(THIS_MODULE);
-        return ret;
-    }
-
-    if (held && ksu_should_hide_mount_for_current()) {
-        if (ksu_install_filter(file, expected, filter))
-            return ret; /* reference is released by ksu_release_filtered() */
-    }
-    if (held)
-        module_put(THIS_MODULE);
+    if (!ret && READ_ONCE(ksu_mount_hide_accepting) &&
+        ksu_should_hide_mount_for_current())
+        ksu_install_filter(file, expected, filter);
     return ret;
 }
 
@@ -482,44 +464,6 @@ static int __nocfi ksu_mountstats_open(struct inode *inode, struct file *file)
 {
     return ksu_open_filtered(inode, file, ksu_orig_mountstats_open,
                              ksu_orig_show_vfsstat, ksu_show_vfsstat);
-}
-
-static bool __nocfi ksu_is_filtered_file(struct file *file)
-{
-    struct seq_file *m;
-    struct ksu_proc_mounts *p;
-
-    if (!file || !file->private_data)
-        return false;
-    m = file->private_data;
-    p = (struct ksu_proc_mounts *)m->private;
-    if (!p)
-        return false;
-    return p->show == ksu_show_vfsmnt || p->show == ksu_show_mountinfo ||
-           p->show == ksu_show_vfsstat;
-}
-
-static int __nocfi ksu_release_filtered(struct inode *inode, struct file *file)
-{
-    ksu_proc_release_fn orig = NULL;
-    bool filtered = ksu_is_filtered_file(file);
-    int ret;
-
-    if (file && file->f_op == ksu_mounts_ops)
-        orig = ksu_orig_mounts_release;
-    else if (file && file->f_op == ksu_mountinfo_ops)
-        orig = ksu_orig_mountinfo_release;
-    else if (file && file->f_op == ksu_mountstats_ops)
-        orig = ksu_orig_mountstats_release;
-    if (!orig) {
-        pr_err_once("mount_hide: release: unmatched file_operations\n");
-        return 0;
-    }
-
-    ret = orig(inode, file);
-    if (filtered)
-        module_put(THIS_MODULE);
-    return ret;
 }
 
 /* patch one file_operations::open; record slot + original for teardown */
@@ -542,21 +486,17 @@ static int ksu_patch_open(struct file_operations *ops, ksu_proc_open_fn newfn, k
     return 0;
 }
 
-static int ksu_patch_release(struct file_operations *ops, ksu_proc_release_fn newfn,
-                             ksu_proc_release_fn **slot_out, ksu_proc_release_fn *orig_out,
-                             const char *name)
+static int ksu_patch_owner(struct module **slot, struct module ***slot_out,
+                           struct module **orig_out, const char *name)
 {
-    ksu_proc_release_fn *slot = &ops->release;
-    ksu_proc_release_fn nf = newfn;
+    struct module *owner = THIS_MODULE;
     int ret;
 
-    if (!*slot)
-        return -ENOENT;
     *orig_out = *slot;
-    pr_info("mount_hide: %s.release: 0x%lx [%pSb]\n", name, (unsigned long)*slot, *slot);
-    ret = ksu_patch_text(slot, &nf, sizeof(nf), KSU_PATCH_TEXT_FLUSH_DCACHE);
+    pr_info("mount_hide: %s.owner: 0x%px -> %pS\n", name, *slot, owner);
+    ret = ksu_patch_text(slot, &owner, sizeof(owner), KSU_PATCH_TEXT_FLUSH_DCACHE);
     if (ret) {
-        pr_err("mount_hide: patch_text %s.release err: %d\n", name, ret);
+        pr_err("mount_hide: patch_text %s.owner err: %d\n", name, ret);
         *orig_out = NULL;
         return ret;
     }
@@ -564,47 +504,58 @@ static int ksu_patch_release(struct file_operations *ops, ksu_proc_release_fn ne
     return 0;
 }
 
-static void ksu_unhook_one(ksu_proc_open_fn **slot, ksu_proc_open_fn *orig, const char *name)
+/* Restore one patched open slot.  Keep the slot/original on failure so a retry
+ * (and any future pre-unload check) still knows the hook is live. */
+static int ksu_restore_open(ksu_proc_open_fn **slot, ksu_proc_open_fn *orig, const char *name)
 {
     int ret;
 
-    if (!*slot || !*orig)
-        return;
+    if (!*slot)
+        return 0;
     ret = ksu_patch_text(*slot, orig, sizeof(*orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
-    if (ret)
-        pr_err("mount_hide: exit: patch_text %s err: %d\n", name, ret);
+    if (ret) {
+        pr_err("mount_hide: restore %s.open err: %d\n", name, ret);
+        return ret;
+    }
     *slot = NULL;
-    /*
-     * Deliberately keep *orig non-NULL: an in-flight .open shim may still call it
-     * while we are restoring the slots.  The unhook path waits for in-flight shims
-     * with synchronize_rcu() before teardown proceeds.
-     */
+    return 0;
 }
 
-static void ksu_unhook_release(ksu_proc_release_fn **slot, ksu_proc_release_fn *orig, const char *name)
+static int ksu_restore_owner(struct module ***slot, struct module **orig, const char *name)
 {
     int ret;
 
-    if (!*slot || !*orig)
-        return;
+    if (!*slot)
+        return 0;
     ret = ksu_patch_text(*slot, orig, sizeof(*orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
-    if (ret)
-        pr_err("mount_hide: exit: patch_text %s.release err: %d\n", name, ret);
+    if (ret) {
+        pr_err("mount_hide: restore %s.owner err: %d\n", name, ret);
+        return ret;
+    }
     *slot = NULL;
+    return 0;
 }
 
-static void ksu_mount_hide_unhook(void)
+static int ksu_mount_hide_unhook(void)
 {
+    int failures = 0;
+
     WRITE_ONCE(ksu_mount_hide_accepting, false);
-    ksu_unhook_one(&ksu_mounts_open_slot, &ksu_orig_mounts_open, "proc_mounts_operations");
-    ksu_unhook_one(&ksu_mountinfo_open_slot, &ksu_orig_mountinfo_open, "proc_mountinfo_operations");
-    ksu_unhook_one(&ksu_mountstats_open_slot, &ksu_orig_mountstats_open, "proc_mountstats_operations");
-    ksu_unhook_release(&ksu_mounts_release_slot, &ksu_orig_mounts_release, "proc_mounts_operations");
-    ksu_unhook_release(&ksu_mountinfo_release_slot, &ksu_orig_mountinfo_release, "proc_mountinfo_operations");
-    ksu_unhook_release(&ksu_mountstats_release_slot, &ksu_orig_mountstats_release,
-                       "proc_mountstats_operations");
-    /* drain in-flight open shims before teardown proceeds */
+    failures += !!ksu_restore_open(&ksu_mounts_open_slot, &ksu_orig_mounts_open,
+                                   "proc_mounts_operations");
+    failures += !!ksu_restore_open(&ksu_mountinfo_open_slot, &ksu_orig_mountinfo_open,
+                                   "proc_mountinfo_operations");
+    failures += !!ksu_restore_open(&ksu_mountstats_open_slot, &ksu_orig_mountstats_open,
+                                   "proc_mountstats_operations");
+    failures += !!ksu_restore_owner(&ksu_mounts_owner_slot, &ksu_orig_mounts_owner,
+                                    "proc_mounts_operations");
+    failures += !!ksu_restore_owner(&ksu_mountinfo_owner_slot, &ksu_orig_mountinfo_owner,
+                                    "proc_mountinfo_operations");
+    failures += !!ksu_restore_owner(&ksu_mountstats_owner_slot, &ksu_orig_mountstats_owner,
+                                    "proc_mountstats_operations");
+    /* Drain open shims that may still be about to call the original. */
     synchronize_rcu();
+    return failures;
 }
 
 /*
@@ -668,38 +619,34 @@ static int ksu_mount_hide_enable(void)
         return -ENOSYS;
     }
 
-    ksu_mounts_ops = ops_mounts;
-    ksu_mountinfo_ops = ops_mountinfo;
-    ksu_mountstats_ops = ops_mountstats;
-
     /*
-     * Keep accepting false until every .open/.release pair is installed.  An
-     * open racing this setup then passes through without taking a module ref,
-     * so the rollback path below cannot strand references.
+     * Patch .owner before .open on all three tables: every open then takes a
+     * module reference through the VFS before any shim can run, including opens
+     * that race this setup and finish during rollback.
      */
     WRITE_ONCE(ksu_mount_hide_accepting, false);
-    ret = ksu_patch_open(ops_mounts, ksu_mounts_open, &ksu_mounts_open_slot, &ksu_orig_mounts_open,
-                         "proc_mounts_operations");
+    ret = ksu_patch_owner(&ops_mounts->owner, &ksu_mounts_owner_slot,
+                          &ksu_orig_mounts_owner, "proc_mounts_operations");
     if (ret)
         goto fail;
-    ret = ksu_patch_release(ops_mounts, ksu_release_filtered, &ksu_mounts_release_slot,
-                            &ksu_orig_mounts_release, "proc_mounts_operations");
+    ret = ksu_patch_owner(&ops_mountinfo->owner, &ksu_mountinfo_owner_slot,
+                          &ksu_orig_mountinfo_owner, "proc_mountinfo_operations");
+    if (ret)
+        goto fail;
+    ret = ksu_patch_owner(&ops_mountstats->owner, &ksu_mountstats_owner_slot,
+                          &ksu_orig_mountstats_owner, "proc_mountstats_operations");
+    if (ret)
+        goto fail;
+    ret = ksu_patch_open(ops_mounts, ksu_mounts_open, &ksu_mounts_open_slot, &ksu_orig_mounts_open,
+                         "proc_mounts_operations");
     if (ret)
         goto fail;
     ret = ksu_patch_open(ops_mountinfo, ksu_mountinfo_open, &ksu_mountinfo_open_slot, &ksu_orig_mountinfo_open,
                          "proc_mountinfo_operations");
     if (ret)
         goto fail;
-    ret = ksu_patch_release(ops_mountinfo, ksu_release_filtered, &ksu_mountinfo_release_slot,
-                            &ksu_orig_mountinfo_release, "proc_mountinfo_operations");
-    if (ret)
-        goto fail;
     ret = ksu_patch_open(ops_mountstats, ksu_mountstats_open, &ksu_mountstats_open_slot, &ksu_orig_mountstats_open,
                          "proc_mountstats_operations");
-    if (ret)
-        goto fail;
-    ret = ksu_patch_release(ops_mountstats, ksu_release_filtered, &ksu_mountstats_release_slot,
-                            &ksu_orig_mountstats_release, "proc_mountstats_operations");
     if (ret)
         goto fail;
 
@@ -709,14 +656,21 @@ static int ksu_mount_hide_enable(void)
 
 fail:
     /* roll back any slot already patched so the three files stay consistent */
-    ksu_mount_hide_unhook();
+    if (ksu_mount_hide_unhook())
+        pr_emerg("mount_hide: rollback left hooks installed; enable failed: %d\n", ret);
     return ret;
 }
 
-static void ksu_mount_hide_disable(void)
+/*
+ * Full teardown of the rodata hooks, used only when the module is going away.
+ * Normal feature disable keeps the hooks installed as pass-throughs (see
+ * mount_hide_feature_set).  Returns the number of slots that could not be
+ * restored; failed slots stay recorded for a retry.
+ */
+static int ksu_mount_hide_disable(void)
 {
     pr_info("mount_hide: exit mount hide\n");
-    ksu_mount_hide_unhook();
+    return ksu_mount_hide_unhook();
 }
 
 static int mount_hide_feature_get(u64 *value)
@@ -778,13 +732,25 @@ void __init ksu_mount_hide_init(void)
  * already inside ksu_*_open is not covered by synchronize_rcu(). Unloading the
  * module while such a file is still read is therefore unsafe.
  */
-void __exit ksu_mount_hide_exit(void)
+int __exit ksu_mount_hide_exit(void)
 {
+    int failures = 0;
+
+    /* Stop new feature ioctls first; unregister waits for an in-flight setter. */
+    ksu_unregister_feature_handler(KSU_FEATURE_MOUNT_HIDE);
+
     mutex_lock(&ksu_mount_hide_mutex);
     if (ksu_mount_hide_running) {
-        ksu_mount_hide_disable();
-        ksu_mount_hide_running = false;
+        failures = ksu_mount_hide_disable();
+        if (!failures)
+            ksu_mount_hide_running = false;
+    } else {
+        /* A failed enable may still have left a subset of slots patched. */
+        failures = ksu_mount_hide_unhook();
     }
     mutex_unlock(&ksu_mount_hide_mutex);
-    ksu_unregister_feature_handler(KSU_FEATURE_MOUNT_HIDE);
+
+    if (failures)
+        pr_emerg("mount_hide: %d hook slot(s) could not be restored at module exit\n", failures);
+    return failures;
 }
