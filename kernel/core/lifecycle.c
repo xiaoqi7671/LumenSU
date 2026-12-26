@@ -8,7 +8,7 @@
 #include "lifecycle.h"
 #include "klog.h" // IWYU pragma: keep
 
-#define KSU_MAX_SUBSYSTEMS 16
+#define KSU_MAX_SUBSYSTEMS 48
 
 static DEFINE_MUTEX(ksu_lifecycle_mutex);
 

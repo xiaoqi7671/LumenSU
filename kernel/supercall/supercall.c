@@ -17,6 +17,8 @@
 #include "supercall/internal.h"
 #include "arch.h"
 #include "util.h"
+#include "core/lifecycle.h"
+#include "hook/permanent_gate.h"
 #include "klog.h" // IWYU pragma: keep
 
 #define KSU_DRIVER_PERMISSION_SU_SESSION (1UL << 0)
@@ -30,6 +32,13 @@ struct ksu_install_fd_tw {
     int __user *outp;
 };
 
+static struct ksu_permanent_gate *ksu_supercall_reboot_gate;
+static struct ksu_permanent_gate *ksu_supercall_tw_gate;
+static bool ksu_supercall_accepting = true;
+static bool ksu_supercall_quiescing;
+static bool ksu_supercall_reboot_registered;
+static bool ksu_supercall_subsystem_registered;
+
 static int anon_ksu_release(struct inode *inode, struct file *filp)
 {
     kfree(filp->private_data);
@@ -40,6 +49,10 @@ static int anon_ksu_release(struct inode *inode, struct file *filp)
 static long anon_ksu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
     long ret;
+
+    if (READ_ONCE(ksu_supercall_quiescing) &&
+        cmd != KSU_IOCTL_PREPARE_UNLOAD && cmd != KSU_IOCTL_GET_LIFECYCLE)
+        return -ESHUTDOWN;
 
     if (cmd != KSU_IOCTL_PREPARE_UNLOAD)
         return ksu_supercall_handle_ioctl(filp, cmd, (void __user *)arg);
@@ -146,8 +159,14 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
         if (!tw)
             return 0;
 
+        if (!READ_ONCE(ksu_supercall_accepting) ||
+            !ksu_permanent_gate_code(ksu_supercall_tw_gate)) {
+            kfree(tw);
+            return 0;
+        }
+
         tw->outp = (int __user *)arg4;
-        tw->cb.func = ksu_install_fd_tw_func;
+        tw->cb.func = ksu_permanent_gate_code(ksu_supercall_tw_gate);
 
         if (task_work_add(current, &tw->cb, TWA_RESUME)) {
             kfree(tw);
@@ -163,22 +182,84 @@ static struct kprobe reboot_kp = {
     .pre_handler = reboot_handler_pre,
 };
 
+static int ksu_supercall_quiesce(void)
+{
+    int ret;
+
+    WRITE_ONCE(ksu_supercall_accepting, false);
+    WRITE_ONCE(ksu_supercall_quiescing, true);
+    smp_mb();
+
+    if (ksu_supercall_reboot_gate) {
+        ret = ksu_permanent_gate_close_and_drain(ksu_supercall_reboot_gate, 30000);
+        if (ret) {
+            pr_err("supercall: reboot kprobe gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
+    if (ksu_supercall_reboot_registered) {
+        unregister_kprobe(&reboot_kp);
+        ksu_supercall_reboot_registered = false;
+    }
+    if (ksu_supercall_tw_gate) {
+        ret = ksu_permanent_gate_close_and_drain(ksu_supercall_tw_gate, 30000);
+        if (ret) {
+            pr_err("supercall: install_fd task_work gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
+    return 0;
+}
+
+static void ksu_supercall_release_state(void)
+{
+    ksu_supercall_cleanup_state();
+}
+
+static const struct ksu_subsystem ksu_supercall_subsystem = {
+    .name = "supercall",
+    .quiesce = ksu_supercall_quiesce,
+    .release = ksu_supercall_release_state,
+};
+
 void __init ksu_supercalls_init(void)
 {
     int rc;
 
     ksu_supercall_dump_commands();
 
-    rc = register_kprobe(&reboot_kp);
+    rc = ksu_permanent_gate_wrap_callback((void *)ksu_install_fd_tw_func, (void *)kfree,
+                                          &ksu_supercall_tw_gate);
+    if (rc)
+        pr_err("supercall: failed to create install_fd task_work gate: %d\n", rc);
+
+    rc = ksu_permanent_gate_wrap_callback((void *)reboot_handler_pre, NULL,
+                                          &ksu_supercall_reboot_gate);
     if (rc) {
-        pr_err("reboot kprobe failed: %d\n", rc);
+        pr_err("supercall: failed to create reboot kprobe gate: %d\n", rc);
     } else {
-        pr_info("reboot kprobe registered successfully\n");
+        reboot_kp.pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(ksu_supercall_reboot_gate);
+        rc = register_kprobe(&reboot_kp);
+        if (rc) {
+            pr_err("reboot kprobe failed: %d\n", rc);
+        } else {
+            ksu_supercall_reboot_registered = true;
+            pr_info("reboot kprobe registered successfully\n");
+        }
+    }
+
+    if (!ksu_supercall_subsystem_registered) {
+        rc = ksu_lifecycle_register(&ksu_supercall_subsystem);
+        if (rc)
+            pr_err("supercall: register lifecycle subsystem failed: %d\n", rc);
+        else
+            ksu_supercall_subsystem_registered = true;
     }
 }
 
-void __exit ksu_supercalls_exit(void)
+void ksu_supercalls_exit(void)
 {
-    unregister_kprobe(&reboot_kp);
-    ksu_supercall_cleanup_state();
+    int ret = ksu_supercall_quiesce();
+    if (ret)
+        pr_err("supercall: exit quiesce failed: %d\n", ret);
 }

@@ -6,6 +6,8 @@
 #include <linux/string.h>
 
 #include "policy/feature.h"
+#include "core/lifecycle.h"
+#include "hook/permanent_gate.h"
 #include "feature/avc_spoof.h"
 #include "klog.h"
 #include "runtime/ksud_boot.h"
@@ -29,6 +31,8 @@ static bool boot_completed;
 #include "arch.h"
 
 static struct kprobe *slow_avc_audit_kp;
+static struct ksu_permanent_gate *slow_avc_audit_gate;
+static bool ksu_avc_subsystem_registered;
 
 static int slow_avc_audit_pre_handler(struct kprobe *p, struct pt_regs *regs)
 {
@@ -61,32 +65,50 @@ static int slow_avc_audit_pre_handler(struct kprobe *p, struct pt_regs *regs)
 static struct kprobe *init_avc_kprobe(const char *name, kprobe_pre_handler_t handler)
 {
     struct kprobe *kp = kzalloc(sizeof(*kp), GFP_KERNEL);
+    struct ksu_permanent_gate *gate = NULL;
     int ret;
 
     if (!kp)
         return NULL;
 
+    ret = ksu_permanent_gate_wrap_callback((void *)handler, NULL, &gate);
+    if (ret) {
+        pr_err("avc_spoof: failed to create kprobe gate for %s: %d\n", name, ret);
+        kfree(kp);
+        return NULL;
+    }
+
     kp->symbol_name = name;
-    kp->pre_handler = handler;
+    kp->pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(gate);
     ret = register_kprobe(kp);
     pr_info("avc_spoof: register_%s kprobe: %d\n", name, ret);
     if (ret) {
         kfree(kp);
         return NULL;
     }
+    slow_avc_audit_gate = gate;
     return kp;
 }
 
-static void destroy_avc_kprobe(struct kprobe **kp_ptr)
+static int destroy_avc_kprobe(struct kprobe **kp_ptr)
 {
     struct kprobe *kp = *kp_ptr;
 
     if (!kp)
-        return;
+        return 0;
+
+    if (slow_avc_audit_gate) {
+        int ret = ksu_permanent_gate_close_and_drain(slow_avc_audit_gate, 30000);
+        if (ret) {
+            pr_err("avc_spoof: kprobe gate drain failed: %d\n", ret);
+            return ret;
+        }
+        slow_avc_audit_gate = NULL;
+    }
     unregister_kprobe(kp);
-    synchronize_rcu();
     kfree(kp);
     *kp_ptr = NULL;
+    return 0;
 }
 #endif /* CONFIG_KPROBES */
 
@@ -119,14 +141,26 @@ static int get_avc_sids(void)
     return 0;
 }
 
-void ksu_avc_spoof_disable(void)
+static int avc_spoof_disable_internal(void)
 {
 #ifdef CONFIG_KPROBES
+    int ret;
+
     pr_info("avc_spoof: unregister slow_avc_audit kprobe\n");
-    destroy_avc_kprobe(&slow_avc_audit_kp);
+    ret = destroy_avc_kprobe(&slow_avc_audit_kp);
+    if (ret)
+        return ret;
 #endif
     atomic_set(&disable_spoof, 1);
     pr_info("avc_spoof: slow_avc_audit spoofing disabled\n");
+    return 0;
+}
+
+void ksu_avc_spoof_disable(void)
+{
+    int ret = avc_spoof_disable_internal();
+    if (ret)
+        pr_err("avc_spoof: disable failed: %d\n", ret);
 }
 
 void ksu_avc_spoof_enable(void)
@@ -196,21 +230,53 @@ void ksu_avc_spoof_late_init(void)
         ksu_avc_spoof_enable();
 }
 
+static int ksu_avc_quiesce(void)
+{
+    int ret = 0;
+
+#ifndef CONFIG_KPROBES
+    return 0;
+#endif
+    if (ksu_avc_spoof_enabled) {
+        ret = avc_spoof_disable_internal();
+        if (ret)
+            return ret;
+    }
+    if (avc_spoof_registered) {
+        ksu_unregister_feature_handler(KSU_FEATURE_AVC_SPOOF);
+        avc_spoof_registered = false;
+    }
+    return 0;
+}
+
+static const struct ksu_subsystem ksu_avc_subsystem = {
+    .name = "avc_spoof",
+    .quiesce = ksu_avc_quiesce,
+};
+
 void __init ksu_avc_spoof_init(void)
 {
+    int ret;
+
 #ifndef CONFIG_KPROBES
     pr_warn("avc_spoof: CONFIG_KPROBES is disabled; feature unavailable\n");
-    return;
-#endif
+#else
     avc_spoof_registered = !ksu_register_feature_handler(&avc_spoof_handler);
     if (!avc_spoof_registered)
         pr_err("avc_spoof: failed to register feature handler\n");
+#endif
+    if (!ksu_avc_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_avc_subsystem);
+        if (ret)
+            pr_err("avc_spoof: register lifecycle subsystem failed: %d\n", ret);
+        else
+            ksu_avc_subsystem_registered = true;
+    }
 }
 
-void __exit ksu_avc_spoof_exit(void)
+void ksu_avc_spoof_exit(void)
 {
-    if (ksu_avc_spoof_enabled)
-        ksu_avc_spoof_disable();
-    if (avc_spoof_registered)
-        ksu_unregister_feature_handler(KSU_FEATURE_AVC_SPOOF);
+    int ret = ksu_avc_quiesce();
+    if (ret)
+        pr_err("avc_spoof: exit quiesce failed: %d\n", ret);
 }

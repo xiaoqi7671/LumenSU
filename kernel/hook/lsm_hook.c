@@ -9,6 +9,7 @@
 
 #include "infra/symbol_resolver.h"
 #include "hook/lsm_hook.h"
+#include "core/lifecycle.h"
 #include "hook/patch_memory.h"
 #include "klog.h" // IWYU pragma: keep
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -459,8 +460,25 @@ int ksu_unregister_lsm_hook(struct ksu_lsm_hook *hook)
     return ret;
 }
 
+static int ksu_lsm_quiesce(void)
+{
+    if (READ_ONCE(ksu_lsm_hook_count) != 0)
+        return -EOPNOTSUPP;
+    return 0;
+}
+
+static const struct ksu_subsystem ksu_lsm_subsystem = {
+    .name = "lsm_hook",
+    .quiesce = ksu_lsm_quiesce,
+};
+
 void __init ksu_lsm_hook_init(void)
 {
+    int ret;
+
+    ret = ksu_lifecycle_register(&ksu_lsm_subsystem);
+    if (ret)
+        pr_err("lsm_hook: register lifecycle subsystem failed: %d\n", ret);
     pr_info("lsm_hook: init, tracked hooks=%d\n", READ_ONCE(ksu_lsm_hook_count));
 }
 

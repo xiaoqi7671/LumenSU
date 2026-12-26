@@ -4,6 +4,7 @@
 #include "feature/sulog.h"
 #include "klog.h" // IWYU pragma: keep
 #include "policy/feature.h"
+#include "core/lifecycle.h"
 #include "sulog/event.h"
 #include "sulog/fd.h"
 
@@ -36,9 +37,31 @@ bool ksu_sulog_is_enabled(void)
     return ksu_sulog_enabled;
 }
 
+static int ksu_sulog_quiesce(void)
+{
+    return 0;
+}
+
+void ksu_sulog_exit(void);
+
+static const struct ksu_subsystem ksu_sulog_subsystem = {
+    .name = "sulog",
+    .quiesce = ksu_sulog_quiesce,
+    .release = ksu_sulog_exit,
+};
+static bool ksu_sulog_subsystem_registered;
+
 void __init ksu_sulog_init(void)
 {
     int ret;
+
+    if (!ksu_sulog_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_sulog_subsystem);
+        if (ret)
+            pr_err("sulog: register lifecycle subsystem failed: %d\n", ret);
+        else
+            ksu_sulog_subsystem_registered = true;
+    }
 
     ksu_sulog_enabled = false;
 
@@ -58,7 +81,7 @@ void __init ksu_sulog_init(void)
     ksu_sulog_fd_init();
 }
 
-void __exit ksu_sulog_exit(void)
+void ksu_sulog_exit(void)
 {
     ksu_sulog_fd_exit();
     ksu_sulog_events_exit();

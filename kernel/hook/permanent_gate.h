@@ -90,6 +90,18 @@ int ksu_permanent_gate_create(const struct ksu_gate_create_params *params,
                               struct ksu_permanent_gate **out);
 
 /*
+ * Wrap a callback whose ABI preserves x0..x7 and returns a value in x0
+ * (kprobe/kretprobe pre/entry/ret handlers, task_work callbacks, read/read_iter
+ * proxies).  If orig_fn is non-NULL a closed Gate calls orig_fn; otherwise a
+ * closed Gate returns 0.  The returned Gate code is what must be registered
+ * with the kernel, never the module function pointer directly.
+ */
+int ksu_permanent_gate_wrap_callback(void *module_handler, void *orig_fn,
+                                     struct ksu_permanent_gate **out);
+int ksu_permanent_gate_wrap_callback_raw(void *module_handler, void *orig_fn,
+                                         u64 flags, struct ksu_permanent_gate **out);
+
+/*
  * Close the Gate (bit 63) and wait for in-flight module calls to drain.  On
  * success, clears the module handler pointer and returns 0.  On timeout the
  * Gate stays closed, handler is retained, and -ETIMEDOUT is returned so the

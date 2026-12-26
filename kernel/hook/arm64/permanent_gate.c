@@ -19,7 +19,7 @@
 #include "infra/symbol_resolver.h"
 #include "klog.h" // IWYU pragma: keep
 
-#define KSU_MAX_PERMANENT_GATES 64
+#define KSU_MAX_PERMANENT_GATES 128
 #define KSU_GATE_DEFAULT_DRAIN_TIMEOUT_MS 30000
 
 /* Keep in sync with gate_asm.S field offsets. */
@@ -202,7 +202,8 @@ int ksu_permanent_gate_create(const struct ksu_gate_create_params *params,
     tmpl = ksu_gate_template_for(params->type);
     if (!tmpl)
         return -EINVAL;
-    if (params->type != KSU_GATE_SYSCALL && !params->orig_fn)
+    if (params->type == KSU_GATE_SYSCALL && !params->orig_fn &&
+        !params->orig_slot_handler && !params->orig_sys_call_table)
         return -EINVAL;
 
     ret = ksu_gate_resolve_allocators();
@@ -340,6 +341,28 @@ fail_unpublished:
      */
     kfree(gate);
     return ret;
+}
+
+int ksu_permanent_gate_wrap_callback_raw(void *module_handler, void *orig_fn,
+                                         u64 flags, struct ksu_permanent_gate **out)
+{
+    struct ksu_gate_create_params params;
+
+    memset(&params, 0, sizeof(params));
+    params.type = KSU_GATE_SHOW;
+    params.module_handler = module_handler;
+    params.orig_fn = orig_fn;
+    params.flags = flags;
+    return ksu_permanent_gate_create(&params, out);
+}
+
+int ksu_permanent_gate_wrap_callback(void *module_handler, void *orig_fn,
+                                     struct ksu_permanent_gate **out)
+{
+    /* bit0: closed fallback returns 0 for no-orig callback gates (kprobe,
+     * task_work, tracepoint entry callbacks). */
+    return ksu_permanent_gate_wrap_callback_raw(module_handler, orig_fn,
+                                                orig_fn ? 0 : 1, out);
 }
 
 static bool ksu_gate_state_closed(u64 state)

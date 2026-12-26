@@ -65,8 +65,13 @@ ksu_gate_template_show_start:
     cbnz w11, .Lshow_release_then_fallback
 .Lshow_fallback:
     ldr x16, [x20, #0]            /* meta.orig_fn */
-    cbz x16, .Lshow_enosys
+    cbz x16, .Lshow_no_orig
     blr x16
+    b .Lshow_epilogue
+.Lshow_no_orig:
+    ldr x9, [x20, #56]            /* meta.flags: bit0 = return 0 fallback */
+    cbz x9, .Lshow_enosys
+    mov x0, #0
     b .Lshow_epilogue
 .Lshow_enosys:
     movn x0, #37                  /* -ENOSYS */
@@ -119,8 +124,13 @@ ksu_gate_template_open_start:
     cbnz w11, .Lopen_release_then_fallback
 .Lopen_fallback:
     ldr x16, [x20, #0]            /* meta.orig_fn */
-    cbz x16, .Lopen_enosys
+    cbz x16, .Lopen_no_orig
     blr x16
+    b .Lopen_epilogue
+.Lopen_no_orig:
+    ldr x9, [x20, #56]            /* meta.flags: bit0 = return 0 fallback */
+    cbz x9, .Lopen_enosys
+    mov x0, #0
     b .Lopen_epilogue
 .Lopen_enosys:
     movn x0, #37                  /* -ENOSYS */

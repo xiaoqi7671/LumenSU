@@ -37,6 +37,8 @@
 #include "arch.h"
 #include "klog.h" // IWYU pragma: keep
 #include "policy/feature.h"
+#include "core/lifecycle.h"
+#include "hook/permanent_gate.h"
 
 extern struct selinux_policy *backup_sepolicy;
 
@@ -625,7 +627,18 @@ static struct kprobe sh_write_probes[] = {
     { .symbol_name = "selinux_setprocattr", .pre_handler = sh_procattr_pre },
     { .symbol_name = "selinux_inode_setxattr", .pre_handler = sh_xattr_pre },
 };
+static const kprobe_pre_handler_t sh_write_orig_pre[] = {
+    sh_write_buffer_pre, sh_write_buffer_pre, sh_write_buffer_pre,
+    sh_write_buffer_pre, sh_write_buffer_pre, sh_procattr_pre, sh_xattr_pre,
+};
 static bool sh_write_probe_ok[ARRAY_SIZE(sh_write_probes)];
+static struct ksu_permanent_gate *sh_write_gates[ARRAY_SIZE(sh_write_probes)];
+static struct ksu_permanent_gate *sh_access_entry_gate;
+static struct ksu_permanent_gate *sh_access_ret_gate;
+static struct ksu_permanent_gate *sh_status_entry_gate;
+static struct ksu_permanent_gate *sh_status_ret_gate;
+static bool sh_probes_installed;
+static bool sh_subsystem_registered;
 
 static struct kretprobe sh_access_rp = {
     .kp.symbol_name = "sel_write_access",
@@ -643,9 +656,67 @@ static struct kretprobe sh_status_rp = {
     .maxactive = 32,
 };
 
-static void sh_unregister_probes(void)
+static int sh_close_probe_gates(void)
 {
     size_t i;
+    int ret;
+
+    if (sh_status_ret_gate) {
+        ret = ksu_permanent_gate_close_and_drain(sh_status_ret_gate, 30000);
+        if (ret) {
+            pr_err("selinux_hide: status ret gate drain failed: %d\n", ret);
+            return ret;
+        }
+        sh_status_ret_gate = NULL;
+    }
+    if (sh_status_entry_gate) {
+        ret = ksu_permanent_gate_close_and_drain(sh_status_entry_gate, 30000);
+        if (ret) {
+            pr_err("selinux_hide: status entry gate drain failed: %d\n", ret);
+            return ret;
+        }
+        sh_status_entry_gate = NULL;
+    }
+    if (sh_access_ret_gate) {
+        ret = ksu_permanent_gate_close_and_drain(sh_access_ret_gate, 30000);
+        if (ret) {
+            pr_err("selinux_hide: access ret gate drain failed: %d\n", ret);
+            return ret;
+        }
+        sh_access_ret_gate = NULL;
+    }
+    if (sh_access_entry_gate) {
+        ret = ksu_permanent_gate_close_and_drain(sh_access_entry_gate, 30000);
+        if (ret) {
+            pr_err("selinux_hide: access entry gate drain failed: %d\n", ret);
+            return ret;
+        }
+        sh_access_entry_gate = NULL;
+    }
+    for (i = 0; i < ARRAY_SIZE(sh_write_probes); i++) {
+        if (sh_write_gates[i]) {
+            ret = ksu_permanent_gate_close_and_drain(sh_write_gates[i], 30000);
+            if (ret) {
+                pr_err("selinux_hide: write probe %zu gate drain failed: %d\n", i, ret);
+                return ret;
+            }
+            sh_write_gates[i] = NULL;
+        }
+    }
+    return 0;
+}
+
+static int sh_unregister_probes(void)
+{
+    size_t i;
+    int ret;
+
+    if (!sh_probes_installed)
+        return 0;
+
+    ret = sh_close_probe_gates();
+    if (ret)
+        return ret;
 
     if (sh_status_rp_registered) {
         unregister_kretprobe(&sh_status_rp);
@@ -661,6 +732,8 @@ static void sh_unregister_probes(void)
             sh_write_probe_ok[i] = false;
         }
     }
+    sh_probes_installed = false;
+    return 0;
 }
 
 static int sh_register_probes(void)
@@ -668,8 +741,21 @@ static int sh_register_probes(void)
     size_t i;
     int ret;
 
+    if (sh_probes_installed) {
+        ret = sh_unregister_probes();
+        if (ret)
+            return ret;
+    }
+
     memset(sh_write_probe_ok, 0, sizeof(sh_write_probe_ok));
     for (i = 0; i < ARRAY_SIZE(sh_write_probes); i++) {
+        ret = ksu_permanent_gate_wrap_callback((void *)sh_write_orig_pre[i], NULL,
+                                               &sh_write_gates[i]);
+        if (ret) {
+            pr_err("selinux_hide: create gate %zu failed: %d\n", i, ret);
+            goto fail;
+        }
+        sh_write_probes[i].pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(sh_write_gates[i]);
         ret = register_kprobe(&sh_write_probes[i]);
         if (ret) {
             pr_err("selinux_hide: register %s failed: %d\n", sh_write_probes[i].symbol_name, ret);
@@ -678,6 +764,16 @@ static int sh_register_probes(void)
         sh_write_probe_ok[i] = true;
     }
 
+    ret = ksu_permanent_gate_wrap_callback((void *)sh_access_entry, NULL,
+                                           &sh_access_entry_gate);
+    if (ret)
+        goto fail;
+    ret = ksu_permanent_gate_wrap_callback((void *)sh_access_ret, NULL,
+                                           &sh_access_ret_gate);
+    if (ret)
+        goto fail;
+    sh_access_rp.entry_handler = (kretprobe_entry_handler_t)ksu_permanent_gate_code(sh_access_entry_gate);
+    sh_access_rp.handler = (kretprobe_handler_t)ksu_permanent_gate_code(sh_access_ret_gate);
     ret = register_kretprobe(&sh_access_rp);
     if (ret) {
         pr_err("selinux_hide: register sel_write_access kretprobe failed: %d\n", ret);
@@ -685,15 +781,27 @@ static int sh_register_probes(void)
     }
     sh_access_rp_registered = true;
 
+    ret = ksu_permanent_gate_wrap_callback((void *)sh_status_entry, NULL,
+                                           &sh_status_entry_gate);
+    if (ret)
+        goto fail;
+    ret = ksu_permanent_gate_wrap_callback((void *)sh_status_ret, NULL,
+                                           &sh_status_ret_gate);
+    if (ret)
+        goto fail;
+    sh_status_rp.entry_handler = (kretprobe_entry_handler_t)ksu_permanent_gate_code(sh_status_entry_gate);
+    sh_status_rp.handler = (kretprobe_handler_t)ksu_permanent_gate_code(sh_status_ret_gate);
     ret = register_kretprobe(&sh_status_rp);
     if (ret) {
         pr_err("selinux_hide: register sel_open_handle_status kretprobe failed: %d\n", ret);
         goto fail;
     }
     sh_status_rp_registered = true;
+    sh_probes_installed = true;
     return 0;
 
 fail:
+    sh_probes_installed = true;
     sh_unregister_probes();
     return ret;
 }
@@ -725,14 +833,21 @@ static int sh_enable_locked(void)
     return 0;
 }
 
-static void sh_disable_locked(void)
+static int sh_disable_locked(void)
 {
-    if (!sh_enabled)
-        return;
+    int ret;
+
+    if (!sh_enabled && !sh_probes_installed)
+        return 0;
     WRITE_ONCE(sh_enabled, false);
-    sh_unregister_probes();
+    ret = sh_unregister_probes();
+    if (ret) {
+        pr_err("selinux_hide: disable unregister failed: %d\n", ret);
+        return ret;
+    }
     sh_running = false;
     pr_info("selinux_hide: disabled\n");
+    return 0;
 }
 
 static int selinux_hide_feature_get(u64 *value)
@@ -752,7 +867,7 @@ static int selinux_hide_feature_set(u64 value)
     if (value)
         ret = sh_enable_locked();
     else
-        sh_disable_locked();
+        ret = sh_disable_locked();
     mutex_unlock(&sh_mutex);
 
     pr_info("selinux_hide: set to %llu, ret=%d\n", value, ret);
@@ -798,28 +913,50 @@ void ksu_selinux_hide_drop_backup_if_unused(void)
 {
 }
 
+static int ksu_selinux_hide_quiesce(void)
+{
+    int ret;
+
+    mutex_lock(&sh_mutex);
+    ret = sh_disable_locked();
+    mutex_unlock(&sh_mutex);
+    if (ret)
+        return ret;
+
+    ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
+    return 0;
+}
+
+static void ksu_selinux_hide_release(void)
+{
+    WRITE_ONCE(sh_status_page, NULL);
+}
+
+static const struct ksu_subsystem ksu_selinux_hide_subsystem = {
+    .name = "selinux_hide",
+    .quiesce = ksu_selinux_hide_quiesce,
+    .release = ksu_selinux_hide_release,
+};
+
 void __init ksu_selinux_hide_init(void)
 {
     int ret = ksu_register_feature_handler(&selinux_hide_handler);
+    int lret;
 
     pr_info("selinux_hide: feature handler register: %d\n", ret);
+    if (!sh_subsystem_registered) {
+        lret = ksu_lifecycle_register(&ksu_selinux_hide_subsystem);
+        if (lret)
+            pr_err("selinux_hide: register lifecycle subsystem failed: %d\n", lret);
+        else
+            sh_subsystem_registered = true;
+    }
 }
 
-void __exit ksu_selinux_hide_exit(void)
+void ksu_selinux_hide_exit(void)
 {
-    mutex_lock(&sh_mutex);
-    sh_disable_locked();
-    mutex_unlock(&sh_mutex);
-
-    ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
-    /*
-     * Do not free the fake status page here.  An app may still hold an open fd
-     * or a mapping of /sys/fs/selinux/status; sel_read_handle_status() and
-     * sel_mmap_handle_status() keep using filp->private_data after the module
-     * is unloaded, and those callbacks live in the core kernel, not in this
-     * module.  Freeing the page would leave those references dangling.  One
-     * page deliberately stays allocated for the rest of the boot; the selinuxfs
-     * file_operations contract has no release hook we can use to refcount it.
-     */
+    int ret = ksu_selinux_hide_quiesce();
+    if (ret)
+        pr_err("selinux_hide: exit quiesce failed: %d\n", ret);
     WRITE_ONCE(sh_status_page, NULL);
 }

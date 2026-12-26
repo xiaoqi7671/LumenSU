@@ -1,4 +1,5 @@
 #include "policy/feature.h"
+#include "core/lifecycle.h"
 #include "klog.h" // IWYU pragma: keep
 
 #include <linux/bitmap.h>
@@ -10,6 +11,8 @@
 static const struct ksu_feature_handler *feature_handlers[KSU_FEATURE_MAX];
 
 static DEFINE_MUTEX(feature_mutex);
+static bool ksu_feature_quiescing;
+static bool ksu_feature_subsystem_registered;
 
 static const char *const feature_names[KSU_FEATURE_MAX] = {
     [KSU_FEATURE_SU_COMPAT] = "su_compat",
@@ -121,6 +124,11 @@ int __init ksu_register_feature_handler(const struct ksu_feature_handler *handle
     }
 
     mutex_lock(&feature_mutex);
+
+    if (ksu_feature_quiescing) {
+        mutex_unlock(&feature_mutex);
+        return -ESHUTDOWN;
+    }
 
     if (feature_handlers[handler->feature_id]) {
         pr_warn("feature: handler for %u already registered, overwriting\n", handler->feature_id);
@@ -278,18 +286,53 @@ void ksu_feature_apply_forced(void)
     mutex_unlock(&feature_mutex);
 }
 
+static int ksu_feature_quiesce(void)
+{
+    unsigned int i;
+
+    /*
+     * ksu_get_feature()/ksu_set_feature()/apply_forced() call handlers while
+     * holding feature_mutex.  Taking the mutex here therefore waits for every
+     * in-flight handler call to return; clearing the table under it prevents
+     * any new call from reaching a module handler.
+     */
+    mutex_lock(&feature_mutex);
+    ksu_feature_quiescing = true;
+    for (i = 0; i < KSU_FEATURE_MAX; i++)
+        feature_handlers[i] = NULL;
+    mutex_unlock(&feature_mutex);
+    return 0;
+}
+
+void ksu_feature_exit(void);
+
+static const struct ksu_subsystem ksu_feature_subsystem = {
+    .name = "feature",
+    .quiesce = ksu_feature_quiesce,
+    .release = ksu_feature_exit,
+};
+
 void __init ksu_feature_init(void)
 {
     int i;
+    int ret;
 
     for (i = 0; i < KSU_FEATURE_MAX; i++) {
         feature_handlers[i] = NULL;
     }
 
+    if (!ksu_feature_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_feature_subsystem);
+        if (ret)
+            pr_err("feature: register lifecycle subsystem failed: %d\n", ret);
+        else
+            ksu_feature_subsystem_registered = true;
+    }
+
     pr_info("feature: feature management initialized\n");
 }
 
-void __exit ksu_feature_exit(void)
+void ksu_feature_exit(void)
 {
     int i;
 

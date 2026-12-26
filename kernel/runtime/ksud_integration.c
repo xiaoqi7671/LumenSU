@@ -17,6 +17,9 @@
 #include <linux/uaccess.h>
 #include <linux/namei.h>
 #include <linux/workqueue.h>
+#include <linux/gfp.h>
+#include "core/lifecycle.h"
+#include "hook/permanent_gate.h"
 #include <linux/uio.h>
 #include <linux/stat.h>
 
@@ -191,7 +194,14 @@ void ksu_handle_execveat_ksud(const char *path, struct user_arg_ptr *argv)
 
 static ssize_t (*orig_read)(struct file *, char __user *, size_t, loff_t *);
 static ssize_t (*orig_read_iter)(struct kiocb *, struct iov_iter *);
-static struct file_operations fops_proxy;
+static struct file_operations *fops_proxy;
+static struct ksu_permanent_gate *read_proxy_gate;
+static struct ksu_permanent_gate *read_iter_proxy_gate;
+static struct ksu_permanent_gate *input_event_gate;
+static bool input_event_registered;
+static bool stop_input_hook_work_inited;
+static bool ksud_subsystem_registered;
+static bool ksud_subsystem_init_done;
 static ssize_t ksu_rc_pos = 0;
 const size_t ksu_rc_len = sizeof(KERNEL_SU_RC) - 1;
 
@@ -456,19 +466,40 @@ static void ksu_install_rc_hook(struct file *file)
     pr_info("read init.rc, comm: %s, rc_count: %zu, module_rc: %zu\n", current->comm, ksu_rc_len, module_rc_len);
 
     // Now we need to proxy the read and modify the result!
-    // But, we can not modify the file_operations directly, because it's in read-only memory.
-    // We just replace the whole file_operations with a proxy one.
-    memcpy(&fops_proxy, file->f_op, sizeof(struct file_operations));
+    // We can not modify the source file_operations directly (read-only memory),
+    // and the replacement fops must stay valid after module unload.  Allocate an
+    // unowned permanent page, copy the original fops there, and point the two
+    // callbacks at permanent Gates whose closed fallback calls the original
+    // kernel read/read_iter.
     orig_read = file->f_op->read;
-    if (orig_read) {
-        fops_proxy.read = read_proxy;
-    }
     orig_read_iter = file->f_op->read_iter;
-    if (orig_read_iter) {
-        fops_proxy.read_iter = read_iter_proxy;
+    if (orig_read && !read_proxy_gate) {
+        if (ksu_permanent_gate_wrap_callback((void *)read_proxy, (void *)orig_read, &read_proxy_gate)) {
+            pr_err("ksud: create read_proxy gate failed\n");
+            return;
+        }
     }
-    // replace the file_operations
-    file->f_op = &fops_proxy;
+    if (orig_read_iter && !read_iter_proxy_gate) {
+        if (ksu_permanent_gate_wrap_callback((void *)read_iter_proxy, (void *)orig_read_iter, &read_iter_proxy_gate)) {
+            pr_err("ksud: create read_iter_proxy gate failed\n");
+            return;
+        }
+    }
+    if (!fops_proxy) {
+        fops_proxy = (struct file_operations *)__get_free_page(GFP_KERNEL);
+        if (!fops_proxy) {
+            pr_err("ksud: allocate permanent fops proxy failed\n");
+            return;
+        }
+    }
+    memcpy(fops_proxy, file->f_op, sizeof(struct file_operations));
+    if (orig_read && read_proxy_gate)
+        fops_proxy->read = (ssize_t (*)(struct file *, char __user *, size_t, loff_t *))
+            ksu_permanent_gate_code(read_proxy_gate);
+    if (orig_read_iter && read_iter_proxy_gate)
+        fops_proxy->read_iter = (ssize_t (*)(struct kiocb *, struct iov_iter *))
+            ksu_permanent_gate_code(read_iter_proxy_gate);
+    file->f_op = fops_proxy;
 }
 
 static void ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)
@@ -658,7 +689,10 @@ static struct kprobe input_event_kp = {
 
 static void do_stop_input_hook(struct work_struct *work)
 {
-    unregister_kprobe(&input_event_kp);
+    if (input_event_registered) {
+        unregister_kprobe(&input_event_kp);
+        input_event_registered = false;
+    }
 }
 
 static void stop_init_rc_hook()
@@ -677,14 +711,78 @@ static void stop_init_rc_hook()
 void ksu_stop_input_hook_runtime(void)
 {
     static bool input_hook_stopped = false;
-    if (input_hook_stopped) {
+    if (input_hook_stopped)
         return;
-    }
     input_hook_stopped = true;
-    schedule_work(&stop_input_hook_work);
+    if (stop_input_hook_work_inited)
+        schedule_work(&stop_input_hook_work);
 }
 
 // ksud: module support
+static int ksu_ksud_quiesce(void)
+{
+    int ret;
+
+    if (!ksud_subsystem_init_done)
+        return 0;
+
+    if (stop_input_hook_work_inited)
+        cancel_work_sync(&stop_input_hook_work);
+
+    if (input_event_gate) {
+        ret = ksu_permanent_gate_close_and_drain(input_event_gate, 30000);
+        if (ret) {
+            pr_err("ksud: input_event gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
+    if (input_event_registered) {
+        unregister_kprobe(&input_event_kp);
+        input_event_registered = false;
+    }
+
+    if (read_proxy_gate) {
+        ret = ksu_permanent_gate_close_and_drain(read_proxy_gate, 30000);
+        if (ret) {
+            pr_err("ksud: read_proxy gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
+    if (read_iter_proxy_gate) {
+        ret = ksu_permanent_gate_close_and_drain(read_iter_proxy_gate, 30000);
+        if (ret) {
+            pr_err("ksud: read_iter_proxy gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
+
+    ret = ksu_syscall_table_unhook(__NR_read);
+    if (ret && ret != -EIO && ret != -ENOENT) {
+        pr_err("ksud: unhook __NR_read failed: %d\n", ret);
+        return ret;
+    }
+    ret = ksu_syscall_table_unhook(__NR_fstat);
+    if (ret && ret != -EIO && ret != -ENOENT) {
+        pr_err("ksud: unhook __NR_fstat failed: %d\n", ret);
+        return ret;
+    }
+    return 0;
+}
+
+static void ksu_ksud_release(void)
+{
+    if (module_rc_buf)
+        free_module_rc();
+}
+
+void ksu_ksud_exit(void);
+
+static const struct ksu_subsystem ksu_ksud_subsystem = {
+    .name = "ksud",
+    .quiesce = ksu_ksud_quiesce,
+    .release = ksu_ksud_release,
+};
+
 void __init ksu_ksud_init()
 {
     int ret;
@@ -696,20 +794,33 @@ void __init ksu_ksud_init()
     if (ret)
         pr_err("ksud: hook __NR_fstat failed: %d\n", ret);
 
-    ret = register_kprobe(&input_event_kp);
-    pr_info("ksud: input_event_kp: %d\n", ret);
+    ret = ksu_permanent_gate_wrap_callback((void *)input_handle_event_handler_pre, NULL,
+                                           &input_event_gate);
+    if (ret) {
+        pr_err("ksud: create input_event gate failed: %d\n", ret);
+    } else {
+        input_event_kp.pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(input_event_gate);
+        ret = register_kprobe(&input_event_kp);
+        pr_info("ksud: input_event_kp: %d\n", ret);
+        input_event_registered = (ret == 0);
+    }
 
     INIT_WORK(&stop_input_hook_work, do_stop_input_hook);
+    stop_input_hook_work_inited = true;
+    ksud_subsystem_init_done = true;
+
+    if (!ksud_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_ksud_subsystem);
+        if (ret)
+            pr_err("ksud: register lifecycle subsystem failed: %d\n", ret);
+        else
+            ksud_subsystem_registered = true;
+    }
 }
 
-void __exit ksu_ksud_exit()
+void ksu_ksud_exit(void)
 {
-    // TODO:
-    // this should be done before unregister vfs_read_kp
-    // stop_init_rc_hook();
-    unregister_kprobe(&input_event_kp);
-
-    if (module_rc_buf) {
-        free_module_rc();
-    }
+    int ret = ksu_ksud_quiesce();
+    if (ret)
+        pr_err("ksud: exit quiesce failed: %d\n", ret);
 }

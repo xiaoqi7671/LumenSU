@@ -17,6 +17,7 @@
 #include "manager/manager_identity.h"
 #include "manager/throne_tracker.h"
 #include "extension/dynamic_sig_fallback.h"
+#include "core/lifecycle.h"
 
 static DEFINE_MUTEX(throne_tracker_mutex);
 
@@ -397,14 +398,33 @@ out_revert_cred:
     mutex_unlock(&throne_tracker_mutex);
 }
 
-void __init ksu_throne_tracker_init()
+static int ksu_throne_quiesce(void)
 {
-    // nothing to do
-    ksu_sig_fallback_init();
+    ksu_sig_fallback_unregister();
+    return 0;
 }
 
-void __exit ksu_throne_tracker_exit()
+static const struct ksu_subsystem ksu_throne_subsystem = {
+    .name = "throne_tracker",
+    .quiesce = ksu_throne_quiesce,
+};
+static bool ksu_throne_subsystem_registered;
+
+void __init ksu_throne_tracker_init()
 {
-    // nothing to do
-    ksu_sig_fallback_exit();
+    int ret;
+
+    ksu_sig_fallback_init();
+    if (!ksu_throne_subsystem_registered) {
+        ret = ksu_lifecycle_register(&ksu_throne_subsystem);
+        if (ret)
+            pr_err("throne_tracker: register lifecycle subsystem failed: %d\n", ret);
+        else
+            ksu_throne_subsystem_registered = true;
+    }
+}
+
+void ksu_throne_tracker_exit()
+{
+    ksu_sig_fallback_unregister();
 }

@@ -14,6 +14,7 @@
 #include "util.h"
 #include "hook/syscall_hook.h"
 #include "preinit/preinit.h"
+#include "core/lifecycle.h"
 
 #define INIT_PATH "/system/bin/init"
 
@@ -28,12 +29,34 @@ module_param_named(preinit, ksu_preinit_enabled, bool, 0);
 // gone by then, so it lives in an unlinked shmem file.
 static struct file *ksu_preinit_file;
 
+static int ksu_preinit_quiesce(void)
+{
+    ksu_preinit_release();
+    return 0;
+}
+
+static const struct ksu_subsystem ksu_preinit_subsystem = {
+    .name = "preinit",
+    .quiesce = ksu_preinit_quiesce,
+};
+static bool ksu_preinit_subsystem_registered;
+
 void __init ksu_preinit_init(void)
 {
+    int lret;
+
     size_t size = ksu_preinit_runner_end - ksu_preinit_runner_start;
     struct file *file;
     loff_t pos = 0;
     ssize_t written;
+
+    if (!ksu_preinit_subsystem_registered) {
+        lret = ksu_lifecycle_register(&ksu_preinit_subsystem);
+        if (lret)
+            pr_err("preinit: register lifecycle subsystem failed: %d\n", lret);
+        else
+            ksu_preinit_subsystem_registered = true;
+    }
 
     if (!ksu_preinit_enabled) {
         pr_info("preinit: disabled\n");

@@ -102,23 +102,6 @@ module_param(spoof_release, charp, 0);
 static char *spoof_version = NULL;
 module_param(spoof_version, charp, 0);
 
-static int ksu_unmigrated_hooks_quiesce(void)
-{
-    /*
-     * Phase-1 fail-closed guard.  Until every hook subsystem is migrated to
-     * the lifecycle registry, refusing quiesce is the only honest answer:
-     * PREPARE_UNLOAD fails, the long-term module reference stays held and a
-     * normal rmmod returns EBUSY.
-     */
-    pr_err("lifecycle: hook subsystems are not migrated to quiesce yet\n");
-    return -EOPNOTSUPP;
-}
-
-static const struct ksu_subsystem ksu_unmigrated_hooks_subsystem = {
-    .name = "unmigrated_hooks_guard",
-    .quiesce = ksu_unmigrated_hooks_quiesce,
-};
-
 int __init kernelsu_init(void)
 {
     int ret;
@@ -162,11 +145,6 @@ int __init kernelsu_init(void)
     ret = ksu_lifecycle_init();
     if (ret)
         return ret;
-    ret = ksu_lifecycle_register(&ksu_unmigrated_hooks_subsystem);
-    if (ret) {
-        ksu_lifecycle_abort_init();
-        return ret;
-    }
 
     ksu_cred = prepare_creds();
     if (!ksu_cred) {
@@ -265,8 +243,6 @@ int __init kernelsu_init(void)
 
 void __exit kernelsu_exit(void)
 {
-    int hook_failures;
-
     /*
      * module_exit() is not abortable.  Normal rmmod must never reach here
      * before PREPARE_UNLOAD made the state QUIESCED; the long-term module
@@ -277,46 +253,11 @@ void __exit kernelsu_exit(void)
         pr_emerg("lifecycle: module_exit entered before QUIESCED; refusing unsafe cleanup\n");
         return;
     }
+
+    /* Every subsystem was quiesced before the long-term reference was dropped.
+     * This phase only releases already-stopped private/shared data and does not
+     * perform un-cancellable hook restoration. */
     ksu_lifecycle_release_all();
-
-    // Phase 1: Stop all hooks first to prevent new callbacks
-    hook_failures = ksu_syscall_hook_manager_exit();
-
-    ksu_supercalls_exit();
-
-    if (!ksu_late_loaded) {
-        ksu_ksud_exit();
-        ksu_preinit_exit();
-    }
-
-    // Wait for any in-flight RCU readers (e.g. handler traversing allow_list)
-    synchronize_rcu();
-
-    // Phase 2: Now safe to release data structures
-    ksu_observer_exit();
-
-    ksu_throne_tracker_exit();
-
-    ksu_allowlist_exit();
-
-    ksu_shell_su_adb_only_exit();
-    ksu_avc_spoof_exit();
-    ksu_selinux_hide_exit();
-    hook_failures += ksu_lsm_hook_exit();
-    /*
-     * Linux module_exit() returns void: once delete_module() has entered this
-     * function the module cannot veto being freed.  Report failures and keep any
-     * un-restored slots recorded; a fully safe abort requires a pre-unload
-     * quiesce path that holds a module reference while hooks are still live.
-     */
-    if (hook_failures)
-        pr_emerg("kernelsu: %d hook slot(s) could not be restored; module_exit cannot abort unload\n",
-                 hook_failures);
-    ksu_adb_root_exit();
-    ksu_sulog_exit();
-    ksu_feature_exit();
-    ksu_module_blacklist_exit();
-    ksu_extension_exit();
 
     put_cred(ksu_cred);
 }

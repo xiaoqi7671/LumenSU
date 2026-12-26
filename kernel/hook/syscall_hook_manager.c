@@ -20,12 +20,15 @@
 #include "hook/syscall_hook.h"
 #include "hook/syscall_event_bridge.h"
 #include "core/lifecycle.h"
+#include "hook/permanent_gate.h"
 #if defined(__riscv)
 #include "hook/riscv64/syscall_regs.h"
 #endif
 
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
 static bool ksu_hook_manager_accepting;
+static struct ksu_permanent_gate *ksu_sys_enter_gate;
+static void *ksu_sys_enter_callback;
 
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
@@ -73,6 +76,8 @@ enum {
 };
 
 static struct kretprobe *tp_probes;
+static struct ksu_permanent_gate *tp_begin_gate;
+static struct ksu_permanent_gate *tp_end_gate;
 static unsigned int pending_changes;
 static bool tracking;
 
@@ -93,7 +98,7 @@ static void update_marker_mode_locked(void)
     // A NULL enter[1].func means there is no second callback
     // https://android.googlesource.com/kernel/common/+/1db959352f7b544304ad8dd38caa13a75cde388d/kernel/tracepoint.c#301
     ksu_only_listener = false;
-    if (enter && READ_ONCE(enter[0].func) == ksu_sys_enter_handler) {
+    if (enter && READ_ONCE(enter[0].func) == ksu_sys_enter_callback) {
         ksu_only_listener = !READ_ONCE(enter[1].func) && !rcu_access_pointer(__tracepoint_sys_exit.funcs);
     }
     rcu_read_unlock();
@@ -136,19 +141,36 @@ static void free_tp_probes(unsigned int count)
     tp_probes = NULL;
 }
 
-static void remove_tp_probes(void)
+static int remove_tp_probes(void)
 {
     unsigned long flags;
+    int ret;
 
     if (!tp_probes)
-        return;
+        return 0;
 
     ksu_tp_marker_lock(&flags);
     tracking = false;
     ksu_set_only_listener_locked(false);
     ksu_tp_marker_unlock(&flags);
 
+    if (tp_begin_gate) {
+        ret = ksu_permanent_gate_close_and_drain(tp_begin_gate, 30000);
+        if (ret) {
+            pr_err("hook_manager: tp begin gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
+    if (tp_end_gate) {
+        ret = ksu_permanent_gate_close_and_drain(tp_end_gate, 30000);
+        if (ret) {
+            pr_err("hook_manager: tp end gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
+
     free_tp_probes(TP_PROBE_COUNT);
+    return 0;
 }
 
 static void __init init_tp_probes(void)
@@ -174,12 +196,27 @@ static void __init init_tp_probes(void)
     tp_probes[TP_ADD_PROBE].kp.symbol_name = add_name;
     tp_probes[TP_REMOVE_PROBE].kp.symbol_name = "tracepoint_probe_unregister";
 
+    ret = ksu_permanent_gate_wrap_callback((void *)tp_change_begin, NULL, &tp_begin_gate);
+    if (ret) {
+        pr_warn("hook_manager: tp begin gate create failed: %d\n", ret);
+        kfree(tp_probes);
+        tp_probes = NULL;
+        goto shared;
+    }
+    ret = ksu_permanent_gate_wrap_callback((void *)tp_change_end, NULL, &tp_end_gate);
+    if (ret) {
+        pr_warn("hook_manager: tp end gate create failed: %d\n", ret);
+        kfree(tp_probes);
+        tp_probes = NULL;
+        goto shared;
+    }
+
     // syscall_regfunc misses additional probes on an already enabled event
     for (i = 0; i < TP_PROBE_COUNT; i++) {
         struct kretprobe *rp = &tp_probes[i];
 
-        rp->entry_handler = tp_change_begin;
-        rp->handler = tp_change_end;
+        rp->entry_handler = (kretprobe_entry_handler_t)ksu_permanent_gate_code(tp_begin_gate);
+        rp->handler = (kretprobe_handler_t)ksu_permanent_gate_code(tp_end_gate);
         ret = register_kretprobe(rp);
         if (ret) {
             pr_warn("hook_manager: cannot track %s: %d\n", rp->kp.symbol_name, ret);
@@ -214,8 +251,9 @@ static void __init init_tp_probes(void)
 static inline void start_tp_tracking(void)
 {
 }
-static inline void remove_tp_probes(void)
+static inline int remove_tp_probes(void)
 {
+    return 0;
 }
 #endif
 
@@ -225,7 +263,15 @@ static void __init ksu_register_sys_enter(void)
 
     init_tp_probes();
     ksu_mark_running_process();
-    ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
+    ret = ksu_permanent_gate_wrap_callback((void *)ksu_sys_enter_handler, NULL, &ksu_sys_enter_gate);
+    if (ret) {
+        pr_err("hook_manager: failed to create sys_enter gate: %d\n", ret);
+        remove_tp_probes();
+        ksu_unmark_all_process();
+        return;
+    }
+    ksu_sys_enter_callback = ksu_permanent_gate_code(ksu_sys_enter_gate);
+    ret = register_trace_prio_sys_enter(ksu_sys_enter_callback, NULL, INT_MIN);
     if (ret) {
         pr_err("hook_manager: failed to register sys_enter tracepoint: %d\n", ret);
         remove_tp_probes();
@@ -257,13 +303,27 @@ static int ksu_syscall_hook_manager_quiesce(void)
     WRITE_ONCE(ksu_hook_manager_accepting, false);
     smp_mb();
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+    if (ksu_sys_enter_gate) {
+        int ret = ksu_permanent_gate_close_and_drain(ksu_sys_enter_gate, 30000);
+        if (ret) {
+            pr_emerg("hook_manager: sys_enter gate drain failed: %d\n", ret);
+            return ret;
+        }
+    }
     if (sys_enter_registered) {
-        remove_tp_probes();
-        unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
+        unregister_trace_sys_enter(ksu_sys_enter_callback, NULL);
         tracepoint_synchronize_unregister();
-        ksu_unmark_all_process();
         sys_enter_registered = false;
         pr_info("hook_manager: sys_enter tracepoint unregistered\n");
+    }
+    {
+        int ret = remove_tp_probes();
+        if (ret) {
+            pr_emerg("hook_manager: tp probe gate drain failed: %d\n", ret);
+            return ret;
+        }
+        if (ksu_sys_enter_gate)
+            ksu_unmark_all_process();
     }
 #endif
 
@@ -307,7 +367,10 @@ static int ksu_syscall_hook_manager_quiesce(void)
     return 0;
 }
 
-static const char *const ksu_syscall_manager_deps[] = { "mount_hide" };
+static const char *const ksu_syscall_manager_deps[] = {
+    "mount_hide", "supercall", "feature", "extension", "allowlist",
+    "sulog", "selinux_hide", "avc_spoof", "lsm_hook",
+};
 
 static const struct ksu_subsystem ksu_syscall_manager_subsystem = {
     .name = "syscall",
