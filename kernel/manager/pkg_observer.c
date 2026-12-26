@@ -46,7 +46,7 @@ static bool ksu_observer_subsystem_registered;
 #define KSU_OBSERVER_RETRY_DELAY (2 * HZ)
 
 static void ksu_observer_retry_work_fn(struct work_struct *work);
-static void ksu_observer_register_subsystem(void);
+static int ksu_observer_register_subsystem(void);
 static DECLARE_DELAYED_WORK(ksu_observer_retry_work, ksu_observer_retry_work_fn);
 
 static void ksu_track_throne_tw_func(struct callback_head *cb)
