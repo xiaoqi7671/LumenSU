@@ -3,6 +3,8 @@
 #include "../syscall_hook.h"
 
 #include <linux/kallsyms.h>
+#include <linux/atomic.h>
+#include <linux/wait.h>
 #include <linux/mutex.h>
 #include <asm/cacheflush.h>
 #include "infra/symbol_resolver.h"
@@ -16,6 +18,11 @@ int ksu_dispatcher_nr = -1;
 // Hook registration table — read with READ_ONCE from tracepoint/dispatcher
 // context, written with WRITE_ONCE from init/exit context.
 static ksu_syscall_hook_fn syscall_hooks[__NR_syscalls];
+
+/* In-flight dispatcher count: ksu_syscall_hook_exit waits for this to drain
+ * before clearing syscall_hooks, because handlers may sleep. */
+static atomic_t ksu_dispatcher_active = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(ksu_dispatcher_wq);
 
 // Track all hooked syscall entries for restoration.
 // Protected by hooked_entries_lock.
@@ -48,43 +55,50 @@ static int patch_syscall_table(int nr, syscall_fn_t fn)
 
 // Direct syscall table patching: overwrite syscall_table[nr] with fn,
 // save original to *old, and record for restoration at module exit.
-void ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
+int ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
 {
+    int ret, i;
+    bool found = false;
+
     if (ksu_syscall_table == NULL)
-        return;
+        return -ENOENT;
     if (nr < 0 || nr >= __NR_syscalls) {
         pr_info("invalid nr: %d\n", nr);
-        return;
+        return -EINVAL;
     }
 
     mutex_lock(&hooked_entries_lock);
 
     syscall_fn_t orig = READ_ONCE(ksu_syscall_table[nr]);
-    if (old)
-        *old = orig;
 
-    // Record for later restoration
-    int i;
-    bool found = false;
     for (i = 0; i < hooked_count; i++) {
         if (hooked_entries[i].nr == nr) {
             found = true;
             break;
         }
     }
-    if (!found) {
-        if (hooked_count < ARRAY_SIZE(hooked_entries)) {
-            hooked_entries[hooked_count].nr = nr;
-            hooked_entries[hooked_count].orig = orig;
-            hooked_count++;
-        } else {
-            pr_warn("hooked_entries full, cannot track syscall %d for restoration\n", nr);
-        }
+    if (!found && hooked_count >= ARRAY_SIZE(hooked_entries)) {
+        pr_err("hooked_entries full, cannot hook syscall %d\n", nr);
+        mutex_unlock(&hooked_entries_lock);
+        return -ENOSPC;
     }
 
-    patch_syscall_table(nr, fn);
+    ret = patch_syscall_table(nr, fn);
+    if (ret) {
+        mutex_unlock(&hooked_entries_lock);
+        return ret;
+    }
+
+    if (!found) {
+        hooked_entries[hooked_count].nr = nr;
+        hooked_entries[hooked_count].orig = orig;
+        hooked_count++;
+    }
+    if (old)
+        *old = orig;
 
     mutex_unlock(&hooked_entries_lock);
+    return 0;
 }
 
 // Restore syscall_table[nr] to its original value and remove from tracking list.
@@ -142,7 +156,7 @@ static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
 // Unified dispatcher: reads original NR from x8, dispatches to handler.
 // Validates that syscallno matches our dispatcher slot (i.e. we redirected it),
 // otherwise it's a spurious call — return -ENOSYS.
-static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
+static long __nocfi ksu_syscall_dispatcher_inner(const struct pt_regs *regs)
 {
     if (regs->syscallno != ksu_dispatcher_nr)
         return -ENOSYS;
@@ -163,6 +177,17 @@ static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
     }
 
     return -ENOSYS;
+}
+
+static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
+{
+    long ret;
+
+    atomic_inc(&ksu_dispatcher_active);
+    ret = ksu_syscall_dispatcher_inner(regs);
+    if (atomic_dec_and_test(&ksu_dispatcher_active))
+        wake_up_all(&ksu_dispatcher_wq);
+    return ret;
 }
 
 // Register a handler into the dispatcher's routing table.
@@ -199,7 +224,7 @@ bool ksu_has_syscall_hook(int nr)
 
 void __init ksu_syscall_hook_init(void)
 {
-    int ni_slot;
+    int ni_slot, ret;
 
     memset(syscall_hooks, 0, sizeof(syscall_hooks));
 
@@ -215,8 +240,13 @@ void __init ksu_syscall_hook_init(void)
         return;
     }
 
+    ret = ksu_syscall_table_hook(ni_slot, (syscall_fn_t)ksu_syscall_dispatcher, NULL);
+    if (ret) {
+        pr_err("failed to install syscall dispatcher at slot %d: %d\n", ni_slot, ret);
+        ksu_dispatcher_nr = -1;
+        return;
+    }
     ksu_dispatcher_nr = ni_slot;
-    ksu_syscall_table_hook(ksu_dispatcher_nr, (syscall_fn_t)ksu_syscall_dispatcher, NULL);
     pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
 }
 
@@ -246,7 +276,9 @@ clear_state:
     // Now that the syscall table is restored, clear internal state.
     // At this point the tracepoint is already unregistered and synchronized
     // (done by ksu_syscall_hook_manager_exit before calling us), so no new
-    // dispatches will occur.
+    // dispatches will occur.  Wait for handlers that were already dispatched;
+    // they may sleep and still read syscall_hooks.
+    wait_event(ksu_dispatcher_wq, atomic_read(&ksu_dispatcher_active) == 0);
     memset(syscall_hooks, 0, sizeof(syscall_hooks));
     ksu_dispatcher_nr = -1;
 

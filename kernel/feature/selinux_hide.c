@@ -113,6 +113,7 @@ static bool sh_sanitize_buf(char *buf, size_t size)
     if (len < 4)
         return false;
 
+    rcu_read_lock();
     idx = READ_ONCE(sh_active_table);
     smp_rmb();
     tbl = &sh_tables[idx];
@@ -120,6 +121,7 @@ static bool sh_sanitize_buf(char *buf, size_t size)
         if (sh_sanitize_one(buf, len, &tbl->rules[i]))
             changed = true;
     }
+    rcu_read_unlock();
     return changed;
 }
 
@@ -168,6 +170,7 @@ static int sh_build_rules(void)
     struct hashtab_node *node;
     u32 i;
     int next;
+    bool truncated = false;
 
     if (!backup_sepolicy)
         return -EAGAIN;
@@ -185,9 +188,8 @@ static int sh_build_rules(void)
     live_db = &live->policydb;
     stock_db = &backup_sepolicy->policydb;
 
-    for (i = 0; i < live_db->p_types.table.size && dst->count < SH_MAX_TYPES; i++) {
-        for (node = live_db->p_types.table.htable[i]; node && dst->count < SH_MAX_TYPES;
-             node = node->next) {
+    for (i = 0; i < live_db->p_types.table.size; i++) {
+        for (node = live_db->p_types.table.htable[i]; node; node = node->next) {
             const char *name = (const char *)node->key;
             struct type_datum *td = (struct type_datum *)node->datum;
             size_t len;
@@ -202,6 +204,11 @@ static int sh_build_rules(void)
             if (len < 2 || len >= SH_NAME_MAX)
                 continue;
 
+            if (dst->count >= SH_MAX_TYPES) {
+                truncated = true;
+                continue;
+            }
+
             rule = &dst->rules[dst->count];
             memcpy(rule->tok, name, len + 1);
             rule->len = (u8)len;
@@ -214,6 +221,11 @@ static int sh_build_rules(void)
 
     smp_wmb();
     WRITE_ONCE(sh_active_table, next);
+    /* Wait for readers that may still be traversing the now-inactive table. */
+    synchronize_rcu();
+    if (truncated)
+        pr_warn("selinux_hide: type rule table full at %u entries; newer added types are ignored\n",
+                SH_MAX_TYPES);
     pr_info("selinux_hide: tracking %u added type(s)\n", dst->count);
     return 0;
 }
@@ -513,7 +525,7 @@ static int sh_access_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
     stock = sh_stock_allowed(ctx->stype, ctx->ttype, ctx->tclass);
     new_len = sh_mask_access_output(ctx->buf, (size_t)rv, stock);
     if (new_len >= 0)
-        regs->regs[0] = new_len;
+        PT_REGS_RC(regs) = new_len;
     return 0;
 }
 
@@ -654,41 +666,31 @@ static void sh_unregister_probes(void)
 static int sh_register_probes(void)
 {
     size_t i;
-    int ret, required_ok = 0;
+    int ret;
 
     memset(sh_write_probe_ok, 0, sizeof(sh_write_probe_ok));
     for (i = 0; i < ARRAY_SIZE(sh_write_probes); i++) {
         ret = register_kprobe(&sh_write_probes[i]);
-        if (ret == 0) {
-            sh_write_probe_ok[i] = true;
-            required_ok++;
-        } else if (i == 0) {
+        if (ret) {
             pr_err("selinux_hide: register %s failed: %d\n", sh_write_probes[i].symbol_name, ret);
             goto fail;
-        } else {
-            pr_info("selinux_hide: optional probe %s skipped: %d\n",
-                    sh_write_probes[i].symbol_name, ret);
         }
+        sh_write_probe_ok[i] = true;
     }
-    if (required_ok == 0)
-        goto fail;
 
     ret = register_kretprobe(&sh_access_rp);
-    if (ret == 0) {
-        sh_access_rp_registered = true;
-    } else {
+    if (ret) {
         pr_err("selinux_hide: register sel_write_access kretprobe failed: %d\n", ret);
         goto fail;
     }
+    sh_access_rp_registered = true;
 
-    if (READ_ONCE(sh_status_page)) {
-        ret = register_kretprobe(&sh_status_rp);
-        if (ret == 0) {
-            sh_status_rp_registered = true;
-        } else {
-            pr_warn("selinux_hide: register sel_open_handle_status kretprobe failed: %d\n", ret);
-        }
+    ret = register_kretprobe(&sh_status_rp);
+    if (ret) {
+        pr_err("selinux_hide: register sel_open_handle_status kretprobe failed: %d\n", ret);
+        goto fail;
     }
+    sh_status_rp_registered = true;
     return 0;
 
 fail:
@@ -810,9 +812,14 @@ void __exit ksu_selinux_hide_exit(void)
     mutex_unlock(&sh_mutex);
 
     ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
-    if (READ_ONCE(sh_status_page)) {
-        struct page *page = READ_ONCE(sh_status_page);
-        WRITE_ONCE(sh_status_page, NULL);
-        __free_page(page);
-    }
+    /*
+     * Do not free the fake status page here.  An app may still hold an open fd
+     * or a mapping of /sys/fs/selinux/status; sel_read_handle_status() and
+     * sel_mmap_handle_status() keep using filp->private_data after the module
+     * is unloaded, and those callbacks live in the core kernel, not in this
+     * module.  Freeing the page would leave those references dangling.  One
+     * page deliberately stays allocated for the rest of the boot; the selinuxfs
+     * file_operations contract has no release hook we can use to refcount it.
+     */
+    WRITE_ONCE(sh_status_page, NULL);
 }

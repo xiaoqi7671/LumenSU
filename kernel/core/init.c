@@ -235,6 +235,8 @@ int __init kernelsu_init(void)
 
 void __exit kernelsu_exit(void)
 {
+    int lsm_failures;
+
     // Phase 1: Stop all hooks first to prevent new callbacks
     ksu_syscall_hook_manager_exit();
 
@@ -258,7 +260,9 @@ void __exit kernelsu_exit(void)
     ksu_shell_su_adb_only_exit();
     ksu_avc_spoof_exit();
     ksu_selinux_hide_exit();
-    ksu_lsm_hook_exit();
+    lsm_failures = ksu_lsm_hook_exit();
+    if (lsm_failures)
+        pr_emerg("lsm_hook: %d hook(s) could not be restored before unload\n", lsm_failures);
     ksu_adb_root_exit();
     ksu_sulog_exit();
     ksu_feature_exit();
