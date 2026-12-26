@@ -33,6 +33,7 @@
 #include "infra/symbol_resolver.h"
 #include "preinit/preinit.h"
 #include "extension/extension.h"
+#include "lifecycle.h"
 
 #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
 #include <asm/cpufeature.h>
@@ -101,6 +102,23 @@ module_param(spoof_release, charp, 0);
 static char *spoof_version = NULL;
 module_param(spoof_version, charp, 0);
 
+static int ksu_unmigrated_hooks_quiesce(void)
+{
+    /*
+     * Phase-1 fail-closed guard.  Until every hook subsystem is migrated to
+     * the lifecycle registry, refusing quiesce is the only honest answer:
+     * PREPARE_UNLOAD fails, the long-term module reference stays held and a
+     * normal rmmod returns EBUSY.
+     */
+    pr_err("lifecycle: hook subsystems are not migrated to quiesce yet\n");
+    return -EOPNOTSUPP;
+}
+
+static const struct ksu_subsystem ksu_unmigrated_hooks_subsystem = {
+    .name = "unmigrated_hooks_guard",
+    .quiesce = ksu_unmigrated_hooks_quiesce,
+};
+
 int __init kernelsu_init(void)
 {
     int ret;
@@ -141,9 +159,19 @@ int __init kernelsu_init(void)
         pr_alert("shell is allowed at init!");
     }
 
+    ret = ksu_lifecycle_init();
+    if (ret)
+        return ret;
+    ret = ksu_lifecycle_register(&ksu_unmigrated_hooks_subsystem);
+    if (ret) {
+        ksu_lifecycle_abort_init();
+        return ret;
+    }
+
     ksu_cred = prepare_creds();
     if (!ksu_cred) {
         pr_err("prepare cred failed!\n");
+        ksu_lifecycle_abort_init();
         return -ENOSYS;
     }
 
@@ -154,6 +182,7 @@ int __init kernelsu_init(void)
     if (ret) {
         put_cred(ksu_cred);
         ksu_cred = NULL;
+        ksu_lifecycle_abort_init();
         return ret;
     }
 
@@ -237,6 +266,18 @@ int __init kernelsu_init(void)
 void __exit kernelsu_exit(void)
 {
     int hook_failures;
+
+    /*
+     * module_exit() is not abortable.  Normal rmmod must never reach here
+     * before PREPARE_UNLOAD made the state QUIESCED; the long-term module
+     * reference enforces that.  If a forced unload bypasses module references,
+     * refuse to run unsafe hook teardown and make the bypass visible.
+     */
+    if (!ksu_lifecycle_is_quiesced()) {
+        pr_emerg("lifecycle: module_exit entered before QUIESCED; refusing unsafe cleanup\n");
+        return;
+    }
+    ksu_lifecycle_release_all();
 
     // Phase 1: Stop all hooks first to prevent new callbacks
     hook_failures = ksu_syscall_hook_manager_exit();

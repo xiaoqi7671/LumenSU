@@ -4,6 +4,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/kprobes.h>
+#include <linux/module.h>
 #include <linux/pid.h>
 #include <linux/slab.h>
 #include <linux/syscalls.h>
@@ -38,7 +39,24 @@ static int anon_ksu_release(struct inode *inode, struct file *filp)
 
 static long anon_ksu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-    return ksu_supercall_handle_ioctl(filp, cmd, (void __user *)arg);
+    long ret;
+
+    if (cmd != KSU_IOCTL_PREPARE_UNLOAD)
+        return ksu_supercall_handle_ioctl(filp, cmd, (void __user *)arg);
+
+    /*
+     * Temporary module reference for the control callback.  The open anon fd
+     * already owns a reference through anon_ksu_fops.owner; that reference is
+     * only dropped by fdput()/__fput() after this callback returns to VFS, so
+     * ksu_lifecycle_prepare_unload() dropping the long-term reference inside
+     * the callback cannot release the last reference in module text.
+     * This temporary reference is paired strictly after the handler returns.
+     */
+    if (!try_module_get(THIS_MODULE))
+        return -ENODEV;
+    ret = ksu_supercall_handle_ioctl(filp, cmd, (void __user *)arg);
+    module_put(THIS_MODULE);
+    return ret;
 }
 
 static const struct file_operations anon_ksu_fops = {
