@@ -45,9 +45,9 @@ int ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old);
 // ksu_syscall_table_hook(), and remove the entry from the tracking list.
 // Use this to cleanly undo a direct hook when it is no longer needed
 // (e.g. ksud unhooking __NR_read after init.rc injection is done).
-void ksu_syscall_table_unhook(int nr);
+int ksu_syscall_table_unhook(int nr);
 
 void ksu_syscall_hook_init(void);
-void ksu_syscall_hook_exit(void);
+int ksu_syscall_hook_exit(void);
 
 #endif

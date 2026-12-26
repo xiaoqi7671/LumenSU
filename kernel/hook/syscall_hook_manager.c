@@ -253,8 +253,10 @@ void __init ksu_syscall_hook_manager_init(void)
     ksu_sucompat_init();
 }
 
-void __exit ksu_syscall_hook_manager_exit(void)
+int __exit ksu_syscall_hook_manager_exit(void)
 {
+    int failures = 0;
+
     pr_info("hook_manager: ksu_hook_manager_exit called\n");
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
     if (sys_enter_registered) {
@@ -266,14 +268,27 @@ void __exit ksu_syscall_hook_manager_exit(void)
     }
 #endif
 
-    ksu_unregister_syscall_hook(__NR_setresuid);
-    ksu_unregister_syscall_hook(__NR_execve);
-    ksu_unregister_syscall_hook(__NR_execveat);
-    ksu_unregister_syscall_hook(__NR_newfstatat);
-    ksu_unregister_syscall_hook(__NR_faccessat);
+    {
+        int syscall_failures = ksu_syscall_hook_exit();
 
-    ksu_syscall_hook_exit();
+        failures += syscall_failures;
+        if (syscall_failures) {
+            // A syscall table slot still points at the dispatcher.  Keep the
+            // routing entries valid for any invocation that is still in flight.
+            pr_emerg("hook_manager: skipping syscall routing cleanup after %d restore failure(s)\n",
+                     syscall_failures);
+        } else {
+            ksu_unregister_syscall_hook(__NR_setresuid);
+            ksu_unregister_syscall_hook(__NR_execve);
+            ksu_unregister_syscall_hook(__NR_execveat);
+            ksu_unregister_syscall_hook(__NR_newfstatat);
+            ksu_unregister_syscall_hook(__NR_faccessat);
+        }
+    }
 
     ksu_sucompat_exit();
-    ksu_setuid_hook_exit();
+    failures += ksu_setuid_hook_exit();
+    if (failures)
+        pr_emerg("hook_manager: %d hook slot(s) still point into this module\n", failures);
+    return failures;
 }

@@ -663,8 +663,14 @@ static void do_stop_input_hook(struct work_struct *work)
 
 static void stop_init_rc_hook()
 {
-    ksu_syscall_table_unhook(__NR_read);
-    ksu_syscall_table_unhook(__NR_fstat);
+    int ret;
+
+    ret = ksu_syscall_table_unhook(__NR_read);
+    if (ret)
+        pr_err("ksud: failed to unhook __NR_read: %d\n", ret);
+    ret = ksu_syscall_table_unhook(__NR_fstat);
+    if (ret)
+        pr_err("ksud: failed to unhook __NR_fstat: %d\n", ret);
     pr_info("unregister init_rc syscall hook\n");
 }
 

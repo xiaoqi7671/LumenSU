@@ -101,31 +101,41 @@ int ksu_syscall_table_hook(int nr, syscall_fn_t fn, syscall_fn_t *old)
     return 0;
 }
 
-// Restore syscall_table[nr] to its original value and remove from tracking list.
-void ksu_syscall_table_unhook(int nr)
+// Restore syscall_table[nr] to its original value.  Returns 0 only when the
+// table entry was actually restored and removed from the tracking list.
+int ksu_syscall_table_unhook(int nr)
 {
-    int i;
+    int i, ret;
 
     if (ksu_syscall_table == NULL)
-        return;
+        return -ENOENT;
     if (nr < 0 || nr >= __NR_syscalls)
-        return;
+        return -EINVAL;
 
     mutex_lock(&hooked_entries_lock);
 
     for (i = 0; i < hooked_count; i++) {
         if (hooked_entries[i].nr == nr) {
-            patch_syscall_table(nr, hooked_entries[i].orig);
+            syscall_fn_t orig = hooked_entries[i].orig;
+
+            ret = patch_syscall_table(nr, orig);
+            if (ret) {
+                pr_err("unhook syscall %d failed: %d; keeping tracking entry\n", nr, ret);
+                mutex_unlock(&hooked_entries_lock);
+                return ret;
+            }
             // Remove entry by swapping with last
             hooked_entries[i] = hooked_entries[--hooked_count];
             mutex_unlock(&hooked_entries_lock);
             pr_info("unhooked syscall %d\n", nr);
-            return;
+            return 0;
         }
     }
 
     mutex_unlock(&hooked_entries_lock);
     pr_warn("syscall %d not found in hooked entries\n", nr);
+    return -ENOENT;
+}
 }
 
 static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
@@ -250,39 +260,55 @@ void __init ksu_syscall_hook_init(void)
     pr_info("dispatcher installed at slot %d\n", ksu_dispatcher_nr);
 }
 
-void __exit ksu_syscall_hook_exit(void)
+int __exit ksu_syscall_hook_exit(void)
 {
-    int i;
+    int i, failed = 0;
 
     if (!ksu_syscall_table)
         goto clear_state;
 
-    // First, restore all patched syscall table entries while the dispatcher
-    // and hook table are still intact, so in-flight syscalls see valid state.
+    // Restore all patched syscall table entries while the dispatcher and hook
+    // table remain intact.  Failed entries stay in the tracking list and the
+    // dispatcher state is NOT cleared: a syscall table slot may still point at
+    // module code, so callers must see that the teardown is incomplete.
     mutex_lock(&hooked_entries_lock);
-    for (i = 0; i < hooked_count; i++) {
+    for (i = 0; i < hooked_count;) {
         int nr = hooked_entries[i].nr;
         syscall_fn_t orig = hooked_entries[i].orig;
 
         pr_info("restore syscall %d to 0x%lx\n", nr, (unsigned long)orig);
         if (ksu_patch_text(&ksu_syscall_table[nr], &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
-            pr_err("restore syscall %d failed\n", nr);
+            pr_err("restore syscall %d failed; keeping tracking entry\n", nr);
+            failed++;
+            i++;
+            continue;
         }
+        // Remove this restored entry by swapping with the last pending one.
+        hooked_entries[i] = hooked_entries[--hooked_count];
     }
-    hooked_count = 0;
     mutex_unlock(&hooked_entries_lock);
 
+    if (failed) {
+        pr_emerg("syscall_hook: %d syscall table hook(s) could not be restored; keeping dispatcher state\n",
+                 failed);
+        return failed;
+    }
+
 clear_state:
-    // Now that the syscall table is restored, clear internal state.
-    // At this point the tracepoint is already unregistered and synchronized
-    // (done by ksu_syscall_hook_manager_exit before calling us), so no new
-    // dispatches will occur.  Wait for handlers that were already dispatched;
-    // they may sleep and still read syscall_hooks.
+    // All table entries that pointed into this module have been restored.  The
+    // tracepoint was unregistered and synchronized by the caller, so no new
+    // redirection reaches the dispatcher.  Wait for dispatchers already inside
+    // the function (handlers may sleep) before invalidating syscall_hooks.
+    // NOTE: this count cannot cover a CPU that already loaded the dispatcher
+    // function pointer before table restoration but has not yet entered it;
+    // stop_machine() does not provide that guarantee.  Do not treat this wait
+    // as proof that all post-restore callers are gone.
     wait_event(ksu_dispatcher_wq, atomic_read(&ksu_dispatcher_active) == 0);
     memset(syscall_hooks, 0, sizeof(syscall_hooks));
     ksu_dispatcher_nr = -1;
 
     pr_info("all syscall hooks restored\n");
+    return 0;
 }
 
 #endif /* __aarch64__ */
