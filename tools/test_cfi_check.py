@@ -623,12 +623,20 @@ class RawLeafWhitelistTests(unittest.TestCase):
             )
             self.name = name
 
-    def _build(self, include_raw=True, include_inline=False, include_extra=False, break_open=False):
+    def _build(self, include_raw=True, include_inline=False, include_extra=False, break_open=False,
+               open_hex=None, show_hex=None, syscall_hex=None,
+               syscall_reloc_symbol="ksu_syscall_table"):
+        if open_hex is None:
+            open_hex = "00013fd6" if break_open else "40001fd6"
+        if show_hex is None:
+            show_hex = "40003fd6"
+        if syscall_hex is None:
+            syscall_hex = "08000090" + "080140f9" + "08d960f8" + "e00301aa" + "00011fd6"
         segments = [(0x300, self.RAW_CALLER)]
         if include_raw:
-            segments.append((0x100, "00013fd6" if break_open else "40001fd6"))
-            segments.append((0x110, "40003fd6"))
-            segments.append((0x200, "08000090" + "080140f9" + "08d960f8" + "e00301aa" + "00011fd6"))
+            segments.append((0x100, open_hex))
+            segments.append((0x110, show_hex))
+            segments.append((0x200, syscall_hex))
         if include_inline:
             segments.append((0x500, "1f2003d5" * 8 + "40003fd6"))
         if include_extra:
@@ -640,16 +648,21 @@ class RawLeafWhitelistTests(unittest.TestCase):
         for addr, hex_bytes in segments:
             insns.extend(md.disasm(bytes.fromhex(hex_bytes), addr))
         insns.sort(key=lambda i: i.address)
-        relocs = [
-            (".rela.text", 0x200, 275, self.FuncSym("ksu_syscall_table", 0, 1), 0),
-            (".rela.text", 0x204, 286, self.FuncSym("ksu_syscall_table", 0, 1), 0),
-        ]
+        relocs = []
+        if include_raw:
+            relocs = [
+                (".rela.text", 0x200, 275, self.FuncSym(syscall_reloc_symbol, 0, 1), 0),
+                (".rela.text", 0x204, 286, self.FuncSym(syscall_reloc_symbol, 0, 1), 0),
+            ]
+        open_size = len(bytes.fromhex(open_hex))
+        show_size = len(bytes.fromhex(show_hex))
+        syscall_size = len(bytes.fromhex(syscall_hex))
         ranges = [(0x300, 0x31c, "caller")]
         if include_raw:
             ranges += [
-                (0x100, 0x104, "ksu_raw_call_orig_open"),
-                (0x110, 0x114, "ksu_raw_call_orig_show"),
-                (0x200, 0x214, "ksu_raw_call_orig_syscall"),
+                (0x100, 0x100 + open_size, "ksu_raw_call_orig_open"),
+                (0x110, 0x110 + show_size, "ksu_raw_call_orig_show"),
+                (0x200, 0x200 + syscall_size, "ksu_raw_call_orig_syscall"),
             ]
         if include_inline:
             ranges.append((0x500, 0x524, "caller_inlined"))
@@ -659,9 +672,9 @@ class RawLeafWhitelistTests(unittest.TestCase):
         symbols = {"__kcfi_typeid_f": [object()]}
         if include_raw:
             symbols.update({
-                "ksu_raw_call_orig_open": [self.FuncSym("ksu_raw_call_orig_open", 0x100, 4)],
-                "ksu_raw_call_orig_show": [self.FuncSym("ksu_raw_call_orig_show", 0x110, 4)],
-                "ksu_raw_call_orig_syscall": [self.FuncSym("ksu_raw_call_orig_syscall", 0x200, 0x14)],
+                "ksu_raw_call_orig_open": [self.FuncSym("ksu_raw_call_orig_open", 0x100, open_size)],
+                "ksu_raw_call_orig_show": [self.FuncSym("ksu_raw_call_orig_show", 0x110, show_size)],
+                "ksu_raw_call_orig_syscall": [self.FuncSym("ksu_raw_call_orig_syscall", 0x200, syscall_size)],
             })
 
         elf = fake_elf(insns, relocs)
@@ -713,22 +726,165 @@ class RawLeafWhitelistTests(unittest.TestCase):
         mismatch = [i for i in report.warnings() if i.code == "kcfi_raw_leaf_structure_mismatch"]
         self.assertTrue(any(i.details.get("symbol") == "ksu_raw_call_orig_open" for i in mismatch))
 
+    def _mismatch_symbols(self, report):
+        return {
+            i.details.get("symbol")
+            for i in report.warnings()
+            if i.code == "kcfi_raw_leaf_structure_mismatch"
+        }
+
+    def test_open_entry_arg_overwritten_rejected(self):
+        # mov x2, x3; br x2: entry orig (x2) is overwritten before the branch.
+        report = self._run(self._build(open_hex="e20303aa40001fd6"))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("ksu_raw_call_orig_open", self._mismatch_symbols(report))
+
+    def test_show_entry_arg_overwritten_rejected(self):
+        # mov x2, x3; blr x2: entry orig (x2) is overwritten before the branch.
+        report = self._run(self._build(show_hex="e20303aa40003fd6"))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("ksu_raw_call_orig_show", self._mismatch_symbols(report))
+
+    def test_open_entry_arg_alias_preserved_passes(self):
+        # mov x9, x2; br x9: alias still holds the unmodified entry argument.
+        report = self._run(self._build(open_hex="e90302aa20011fd6"))
+        self.assertEqual(report.status(), "PASS")
+        self.assertFalse(report.warnings())
+
+    def test_syscall_target_not_from_required_table_rejected(self):
+        report = self._run(self._build(syscall_reloc_symbol="other_syscall_table"))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("ksu_raw_call_orig_syscall", self._mismatch_symbols(report))
+
+    def test_syscall_table_load_overwritten_rejected(self):
+        # ... ldr x8, [x8, w0, sxtw #3]; mov x8, x9; blr x8
+        report = self._run(self._build(
+            syscall_hex="08000090" + "080140f9" + "08d960f8" + "e80309aa" + "00013fd6"
+        ))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("ksu_raw_call_orig_syscall", self._mismatch_symbols(report))
+
+    def test_syscall_branch_other_register_rejected(self):
+        # target loaded into x8, but branch uses an unrelated x9.
+        report = self._run(self._build(
+            syscall_hex="08000090" + "080140f9" + "08d960f8" + "e00301aa" + "20011fd6"
+        ))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("ksu_raw_call_orig_syscall", self._mismatch_symbols(report))
+
+    def test_syscall_table_load_alias_preserved_passes(self):
+        # ... ldr x8, [...]; mov x9, x8; br x9: same loaded value in alias x9.
+        report = self._run(self._build(
+            syscall_hex="08000090" + "080140f9" + "08d960f8" + "e00301aa" + "e90308aa" + "20013fd6"
+        ))
+        self.assertEqual(report.status(), "PASS")
+        self.assertFalse(report.warnings())
+
+
+class LegacySpillSlotTests(unittest.TestCase):
+    """Legacy stack-slot alias proof must reject overwritten slots."""
+
+    @staticmethod
+    def _verify(hex_bytes):
+        from unittest import mock
+
+        insns = disasm(hex_bytes, 0x1000)
+        call_addr = next(i.address for i in insns if i.mnemonic == "bl")
+        end = 0x1000 + len(bytes.fromhex(hex_bytes))
+
+        class Elf:
+            pass
+
+        elf = Elf()
+        elf.insns = insns
+        elf.insn_index = {i.address: n for n, i in enumerate(insns)}
+        with mock.patch.object(cc, "extract_typeid_before", return_value=0x1234):
+            return cc.verify_legacy_slowpath_site(elf, 0x1000, end, call_addr)
+
+    def test_saved_and_reloaded_slot_accepted(self):
+        # str x8,[sp,#0x10]; mov x1,x8; bl; ldr x8,[sp,#0x10]; blr x8
+        hex_bytes = "e80b00f9" + "e10308aa" + "00000094" + "e80b40f9" + "00013fd6"
+        ok, reason, _typeid, _branch, _target = self._verify(hex_bytes)
+        self.assertTrue(ok, reason)
+
+    def test_slot_overwritten_before_slowpath_rejected(self):
+        # str x8; mov x9,x10; str x9; mov x1,x8; bl; ldr x8; blr x8
+        hex_bytes = (
+            "e80b00f9" + "e9030aaa" + "e90b00f9" + "e10308aa" +
+            "00000094" + "e80b40f9" + "00013fd6"
+        )
+        ok, reason, _typeid, _branch, _target = self._verify(hex_bytes)
+        self.assertFalse(ok)
+        self.assertIn("branch_register_mismatch", reason)
+
+    def test_slot_overwritten_after_slowpath_rejected(self):
+        # str x8; mov x1,x8; bl; mov x9,x10; str x9; ldr x8; blr x8
+        hex_bytes = (
+            "e80b00f9" + "e10308aa" + "00000094" + "e9030aaa" +
+            "e90b00f9" + "e80b40f9" + "00013fd6"
+        )
+        ok, reason, _typeid, _branch, _target = self._verify(hex_bytes)
+        self.assertFalse(ok)
+        self.assertIn("branch_register_mismatch", reason)
+
 
 class LocalJumpTableTests(unittest.TestCase):
+    # cmp w8,#3; b.hi; adrp x9(table reloc); add x9; adr x10,0x1020;
+    # ldrb w11,[x9,x8]; add x10,x10,x11,lsl#2; br x10; 4 nops; ret
+    SWITCH_HEX = (
+        "1f0d0071" + "e8010054" + "09000090" + "29010091" +
+        "8a000010" + "2b696838" + "4a090b8b" + "40011fd6" +
+        "1f2003d5" * 4 + "c0035fd6"
+    )
+    # Without cmp/b.hi bound guard.
+    NO_GUARD_HEX = (
+        "09000090" + "29010091" + "8a000010" + "2b696838" +
+        "4a090b8b" + "40011fd6" + "1f2003d5" * 4 + "c0035fd6"
+    )
+
+    def _make_elf(self, table_bytes=b"\x00\x01\x02\x03", hex_bytes=None,
+                  func_start=0x1000, func_end=0x1034,
+                  reloc_addrs=(0x1008, 0x100C), br_addr=0x101C, table_addr=0x2000):
+        hex_bytes = hex_bytes or self.SWITCH_HEX
+        insns = disasm(hex_bytes, func_start)
+        sec = FakeSym("", 0, 3)
+        relocs = [
+            (".rela.text", reloc_addrs[0], 275, sec, table_addr),
+            (".rela.text", reloc_addrs[1], 277, sec, table_addr),
+        ]
+        elf = fake_elf(insns, relocs)
+        elf.read_module_data = lambda addr, size: (
+            table_bytes[addr - table_addr:addr - table_addr + size]
+            if table_addr <= addr < table_addr + len(table_bytes)
+            else None
+        )
+        return elf, elf.insn_index[br_addr]
+
     def test_clang_switch_jump_table_recognized(self):
-        # adrp x9 (reloc); add x9,x9,#0 (reloc); adr x10,inside;
-        # ldrb w11,[x9,x8]; add x10,x10,x11,lsl#2; br x10
-        insns = disasm("09000090290100916a0000102b6968384a090b8b40011fd6", 0x1000)
-        sec = FakeSym("", 0x2000, 3)
-        elf = fake_elf(insns, [
-            (".rela.text", 0x1000, 275, sec, 0),
-            (".rela.text", 0x1004, 277, sec, 0),
-        ])
-        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1020, 5))
+        elf, idx = self._make_elf(b"\x00\x01\x02\x03")
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_requires_bound_guard(self):
+        elf, idx = self._make_elf(
+            b"\x00\x01\x02\x03", hex_bytes=self.NO_GUARD_HEX,
+            func_end=0x102c, reloc_addrs=(0x1000, 0x1004), br_addr=0x1014,
+        )
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x102c, idx))
+
+    def test_jump_table_entry_out_of_table_bounds_rejected(self):
+        # Only 2 bytes available for the 4-entry table.
+        elf, idx = self._make_elf(b"\x00\x01")
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_external_target_rejected(self):
+        # Third entry points to 0x1020 + 0x20*4 = 0x10a0, outside current function.
+        elf, idx = self._make_elf(b"\x00\x01\x20\x03")
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
 
     def test_non_jump_table_br_not_recognized(self):
         insns = disasm("00011fd6", 0x1000)
         elf = fake_elf(insns)
+        elf.insn_index = {0x1000: 0}
         self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1010, 0))
 
 

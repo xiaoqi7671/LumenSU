@@ -255,8 +255,9 @@ def mem_slot(insn, op_idx: int):
 
 
 def legacy_spill_slots(elf: ModuleElf, func_start: int, before_idx: int, target_reg: str) -> set[tuple[str, int]]:
-    """Find stack slots holding target_reg shortly before a legacy CFI call."""
+    """Find stack slots whose nearest pre-call write stored target_reg."""
     slots: set[tuple[str, int]] = set()
+    seen_slots: set[tuple[str, int]] = set()
     insns = elf.insns
     j = before_idx - 1
     steps = 0
@@ -264,19 +265,23 @@ def legacy_spill_slots(elf: ModuleElf, func_start: int, before_idx: int, target_
         insn = insns[j]
         if insn.mnemonic in ("bl", "blr", "br", "ret", "cbz", "cbnz", "tbz", "tbnz") or insn.mnemonic.startswith("b."):
             break
-        if insn.mnemonic == "str":
-            if reg_base(reg_name(insn, 0)) == target_reg:
-                slot = mem_slot(insn, 1)
-                if slot:
+        if insn.mnemonic in ("str", "stur", "strb", "strh"):
+            slot = mem_slot(insn, 1)
+            if slot is not None and slot not in seen_slots:
+                seen_slots.add(slot)
+                if insn.mnemonic == "str" and reg_base(reg_name(insn, 0)) == target_reg:
                     slots.add(slot)
-        elif insn.mnemonic == "stp":
+        elif insn.mnemonic in ("stp", "stnp"):
             slot = mem_slot(insn, 2)
-            if slot:
+            if slot is not None:
                 base, disp = slot
-                if reg_base(reg_name(insn, 0)) == target_reg:
-                    slots.add((base, disp))
-                if reg_base(reg_name(insn, 1)) == target_reg:
-                    slots.add((base, disp + 8))
+                for n in (0, 1):
+                    s = (base, disp + 8 * n)
+                    if s in seen_slots:
+                        continue
+                    seen_slots.add(s)
+                    if reg_base(reg_name(insn, n)) == target_reg:
+                        slots.add(s)
         j -= 1
         steps += 1
     return slots
@@ -348,6 +353,7 @@ def verify_legacy_slowpath_site(elf: ModuleElf, func_start: int, func_end: int, 
                 pre_aliases.add(dst)
                 changed = True
     aliases = set(pre_aliases)
+    slot_aliases = set(spilled)
     cur = idx + 1
     steps = 0
     visited = set()
@@ -396,19 +402,91 @@ def verify_legacy_slowpath_site(elf: ModuleElf, func_start: int, func_end: int, 
                 if memop is not None and memop.type == ARM64_OP_MEM and memop.mem.base:
                     base = reg_base(insn.reg_name(memop.mem.base))
                     slot = (base, int(memop.mem.disp) + 8 * n) if base else None
-                    if slot in spilled:
+                    if slot in slot_aliases:
                         loaded_alias = True
                 if loaded_alias:
                     aliases.add(dst)
                 else:
                     aliases.discard(dst)
+        elif m in ("str", "stur", "strb", "strh"):
+            src = reg_base(reg_name(insn, 0))
+            memop = insn.operands[1] if len(insn.operands) >= 2 else None
+            if memop is not None and memop.type == ARM64_OP_MEM and memop.mem.base:
+                base = reg_base(insn.reg_name(memop.mem.base))
+                if base:
+                    slot = (base, int(memop.mem.disp))
+                    if m == "str" and src in aliases:
+                        slot_aliases.add(slot)
+                    else:
+                        slot_aliases.discard(slot)
+        elif m in ("stp", "stnp"):
+            memop = insn.operands[2] if len(insn.operands) >= 3 else None
+            if memop is not None and memop.type == ARM64_OP_MEM and memop.mem.base:
+                base = reg_base(insn.reg_name(memop.mem.base))
+                if base:
+                    disp = int(memop.mem.disp)
+                    for n in (0, 1):
+                        slot = (base, disp + 8 * n)
+                        src = reg_base(reg_name(insn, n))
+                        if src in aliases:
+                            slot_aliases.add(slot)
+                        else:
+                            slot_aliases.discard(slot)
         else:
+            if m in ("add", "sub", "mov") and reg_name(insn, 0) == "sp":
+                slot_aliases.clear()
             for reg in list(aliases):
                 if reg in written_gp_regs(insn):
                     aliases.discard(reg)
         cur += 1
         steps += 1
     return False, "indirect_branch_window_exceeded", typeid, None, target_reg
+
+
+def _jump_table_entry_count(elf: ModuleElf, func_start: int, adr_idx: int, idx_reg: str | None):
+    """Find the unsigned upper-bound guard before a switch jump table.
+
+    Clang emits `cmp wIdx, #imm; b.hi default` so valid indices are 0..imm.
+    """
+    if not idx_reg:
+        return None
+    insns = elf.insns
+    j = adr_idx - 1
+    steps = 0
+    while j >= 0 and steps < 16 and insns[j].address >= func_start:
+        insn = insns[j]
+        if insn.mnemonic == "b.hi" and j - 1 >= 0 and insns[j - 1].address >= func_start:
+            cmp_insn = insns[j - 1]
+            if cmp_insn.mnemonic == "cmp" and len(cmp_insn.operands) >= 2:
+                if reg_base(reg_name(cmp_insn, 0)) == idx_reg:
+                    imm = imm_value(cmp_insn, 1)
+                    if imm is not None and 0 <= imm < 256:
+                        return imm + 1
+        j -= 1
+        steps += 1
+    return None
+
+
+def _read_jump_table_bytes(elf: ModuleElf, rels, target_addr: int, size: int):
+    try:
+        _sec, _rtype, sym, addend = rels[0]
+        shndx = int(sym["st_shndx"])
+        sec = elf.sections[shndx]
+        if not (sec["sh_flags"] & 0x2) or sec["sh_type"] == "SHT_NOBITS":
+            return None
+        if sec.name.startswith(".text"):
+            return None
+        base = (int(sym["st_value"]) if getattr(sym, "name", "") and int(sym["st_value"]) else 0) + int(addend)
+        data = sec.data()
+        if 0 <= base and base + size <= len(data):
+            return data[base:base + size]
+        return None
+    except Exception:
+        pass
+    read = getattr(elf, "read_module_data", None)
+    if read is not None:
+        return read(target_addr, size)
+    return None
 
 
 def is_kcfi_local_jump_table(elf: ModuleElf, func_start: int, func_end: int, idx: int) -> bool:
@@ -492,7 +570,142 @@ def is_kcfi_local_jump_table(elf: ModuleElf, func_start: int, func_end: int, idx
         j -= 1
     if table_add_idx is None:
         return False
-    return elf.reloc_address_pair(table_reg, table_add_idx) is not None
+    pair = elf.reloc_address_pair(table_reg, table_add_idx)
+    if pair is None:
+        return False
+
+    # Prove the valid index range from the immediately dominating guard, then
+    # verify every valid table entry targets an instruction inside this function.
+    idx_reg = reg_base(load_insn.reg_name(memop.mem.index))
+    entry_count = _jump_table_entry_count(elf, func_start, adr_idx, idx_reg)
+    if entry_count is None:
+        return False
+    width_info = {
+        "ldrsw": (4, True),
+        "ldr": (4, False),
+        "ldrb": (1, False),
+        "ldrh": (2, False),
+        "ldrsb": (1, True),
+        "ldrsh": (2, True),
+    }.get(load_insn.mnemonic)
+    if width_info is None:
+        return False
+    width, signed = width_info
+    if len(add_insn.operands) < 3:
+        return False
+    shift = add_insn.operands[2].shift
+    if shift.value == 0:
+        shift_amount = 0
+    elif shift.type == 1 and shift.value <= 4:
+        shift_amount = shift.value
+    else:
+        return False
+    scale = 1 << shift_amount
+
+    target_addr, _sym_name, rels = pair
+    table = _read_jump_table_bytes(elf, rels, target_addr, entry_count * width)
+    if table is None or len(table) != entry_count * width:
+        return False
+    insn_index = getattr(elf, "insn_index", None)
+    for i in range(entry_count):
+        chunk = table[i * width:(i + 1) * width]
+        value = int.from_bytes(chunk, "little", signed=signed)
+        target = adr_target + value * scale
+        if not (func_start <= target < func_end):
+            return False
+        if insn_index and target not in insn_index:
+            return False
+    return True
+
+
+def _raw_leaf_reloc_symbol(elf: ModuleElf, insn, rtypes, allowed: set[str]):
+    for _sec, rtype, sym, _addend in elf.relocation_at_text(insn.address):
+        if rtype in rtypes and sym is not None:
+            name = getattr(sym, "name", "")
+            if name in allowed:
+                return name
+    return None
+
+
+def _raw_leaf_mem_operand(insn):
+    for op in insn.operands:
+        if op.type == ARM64_OP_MEM:
+            return op
+    return None
+
+
+def _raw_leaf_branch_uses_entry_arg(body, branch, arg_reg: str):
+    state = {arg_reg: ("entry_arg", arg_reg)}
+    for insn in body:
+        if insn.address >= branch.address:
+            break
+        m = insn.mnemonic
+        if m in ("bl", "blr", "br", "ret", "cbz", "cbnz", "tbz", "tbnz", "b") or m.startswith("b."):
+            return False, "间接分支前存在其他控制流指令"
+        old = dict(state)
+        for dst in written_gp_regs(insn):
+            state.pop(dst, None)
+        if m == "mov":
+            dst = reg_base(reg_name(insn, 0))
+            src = reg_base(reg_name(insn, 1))
+            if dst and src in old:
+                state[dst] = old[src]
+    br_reg = reg_base(reg_name(branch, 0))
+    if state.get(br_reg) == ("entry_arg", arg_reg):
+        return True, ""
+    return False, f"间接分支目标寄存器 {br_reg} 不是未被覆盖的入口参数 {arg_reg}"
+
+
+def _raw_leaf_branch_loads_required_table(elf: ModuleElf, body, branch, required_symbols):
+    required = set(required_symbols)
+    state = {}
+    for insn in body:
+        if insn.address >= branch.address:
+            break
+        m = insn.mnemonic
+        if m in ("bl", "blr", "br", "ret", "cbz", "cbnz", "tbz", "tbnz", "b") or m.startswith("b."):
+            return False, "间接分支前存在其他控制流指令"
+        old = dict(state)
+        for dst in written_gp_regs(insn):
+            state.pop(dst, None)
+        if m == "mov":
+            dst = reg_base(reg_name(insn, 0))
+            src = reg_base(reg_name(insn, 1))
+            if dst and src in old:
+                state[dst] = old[src]
+        elif m == "adrp":
+            dst = reg_base(reg_name(insn, 0))
+            sym = _raw_leaf_reloc_symbol(elf, insn, (275, 276), required)
+            if dst and sym:
+                state[dst] = ("reloc_page", sym)
+        elif m == "add":
+            dst = reg_base(reg_name(insn, 0))
+            base = reg_base(reg_name(insn, 1))
+            sym = _raw_leaf_reloc_symbol(elf, insn, (277, 278, 284, 285, 286), required)
+            if dst and base in old and old[base][0] == "reloc_page" and sym == old[base][1]:
+                state[dst] = ("reloc_addr", sym)
+        elif m in ("ldr", "ldur"):
+            dst = reg_base(reg_name(insn, 0))
+            memop = _raw_leaf_mem_operand(insn)
+            if not dst or memop is None or not memop.mem.base:
+                continue
+            base = reg_base(insn.reg_name(memop.mem.base))
+            if memop.mem.index:
+                # Loading an entry from the table base previously loaded from
+                # the required symbol pointer.
+                if base in old and old[base][0] == "table_ptr":
+                    state[dst] = ("table_entry", old[base][1])
+            else:
+                sym_lo = _raw_leaf_reloc_symbol(elf, insn, (284, 285, 286), required)
+                if sym_lo and base in old and old[base] == ("reloc_page", sym_lo):
+                    state[dst] = ("table_ptr", sym_lo)
+                elif base in old and old[base][0] == "reloc_addr":
+                    state[dst] = ("table_ptr", old[base][1])
+    br_reg = reg_base(reg_name(branch, 0))
+    val = state.get(br_reg)
+    if val and val[0] == "table_entry" and val[1] in required:
+        return True, ""
+    return False, f"间接分支目标寄存器 {br_reg} 不是来自 {','.join(sorted(required))} 的同一加载结果"
 
 
 def validate_raw_leaf_specs(elf: ModuleElf, specs, report: Report) -> dict[tuple[str, int], RawLeafSpec]:
@@ -543,27 +756,18 @@ def validate_raw_leaf_specs(elf: ModuleElf, specs, report: Report) -> dict[tuple
             reason = "包含直接调用，不是最小 raw leaf"
         elif len(branches) != 1:
             reason = f"间接分支数量为 {len(branches)}，预期仅为 1 个"
-        elif spec.expected_arg_reg:
-            br_reg = reg_base(reg_name(branches[0], 0))
-            if br_reg != spec.expected_arg_reg:
-                reason = f"分支目标寄存器 {br_reg} != 预期 {spec.expected_arg_reg}"
-        if reason is None and spec.required_reloc_symbols:
-            rels = list(elf.relocations())
-            required = set(spec.required_reloc_symbols)
-            found = any(
-                start <= off < end and sym_r is not None and sym_r.name in required
-                for _sec, off, _rtype, sym_r, _addend in rels
-            )
-            if not found:
-                reason = f"缺少预期重定位符号 {','.join(sorted(required))}"
-            else:
-                br_reg = reg_base(reg_name(branches[0], 0))
-                loaded = any(
-                    br_reg in written_gp_regs(i) and i.mnemonic in ("ldr", "ldur", "ldp", "ldnp")
-                    for i in body
+        else:
+            branch = branches[0]
+            if spec.expected_arg_reg:
+                ok, why = _raw_leaf_branch_uses_entry_arg(body, branch, spec.expected_arg_reg)
+                if not ok:
+                    reason = why
+            elif spec.required_reloc_symbols:
+                ok, why = _raw_leaf_branch_loads_required_table(
+                    elf, body, branch, spec.required_reloc_symbols
                 )
-                if not loaded:
-                    reason = f"分支目标寄存器 {br_reg} 不是由函数体内存加载取得"
+                if not ok:
+                    reason = why
         if reason is not None:
             report.warn(
                 "kcfi_raw_leaf_structure_mismatch",

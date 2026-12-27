@@ -115,7 +115,8 @@ KMI 还可能同时带有 `INCOMPLETE` 的未决调用点警告。这是符合�
    `__kcfi_typeid_*`）。
 2. legacy：扫描每个 `__cfi_slowpath*` 调用点，回溯 `x1` 目标来源，并验证该
    `__cfi_slowpath*` 调用点确实与后续间接分支使用同一个目标寄存器（支持 callee-saved
-   寄存器以及栈槽保存/恢复别名）；无法证明配对时保持 `INCOMPLETE`。对静态已知或
+   寄存器以及栈槽保存/恢复别名；栈槽要求 slowpath 前最近一次写入确实是目标值，且
+   slowpath 后到读取前没有被其他值覆盖）；无法证明配对时保持 `INCOMPLETE`。对静态已知或
    kallsyms 解析出的目标，用仓库内 `__cfi_check` 机器码模拟校验；目标虽由结构体/全局
    指针动态取得但调用点已与 `__cfi_slowpath*` 配对时，记录
    `legacy_dynamic_target_protected` INFO，由内核 CFI 在运行时校验。同时检查数据重定位
@@ -125,9 +126,12 @@ KMI 还可能同时带有 `INCOMPLETE` 的未决调用点警告。这是符合�
    `find_kernel_symbol_exact` 等解析出的内核符号用 `System.map` + `vmlinux` 类型哈希
    对比。已带有效 KCFI 前缀的动态加载目标记录 `kcfi_dynamic_target_protected` INFO，
    而不是误报未保护调用。Clang 局部 switch 跳转表（`adr`/`adrp+add`、索引加载、
-   `add`、`br`）记录 `kcfi_local_jump_table` INFO。只有最小 raw leaf 可以通过
-   `RAW_LEAF_SPECS` 的精确白名单豁免：绑定精确符号、预期参数寄存器/必要重定位、尺寸
-   上限，并要求函数体内恰好一个间接分支、无直接 `bl`；白名单符号缺失或结构不符都报
+   `add`、`br`）只有在能从前置 `cmp #imm; b.hi` 证明有效索引范围、且所有有效表项都指向
+   当前函数内部指令时才记录 `kcfi_local_jump_table` INFO；否则保持 `INCOMPLETE`。只有
+   最小 raw leaf 可以通过 `RAW_LEAF_SPECS` 的精确白名单豁免：绑定精确符号、预期参数
+   寄存器/必要重定位、尺寸上限，并要求函数体内恰好一个间接分支、无直接 `bl`；
+   open/show 必须证明分支使用未被覆盖的入口 `orig`，syscall 必须证明目标来自
+   `ksu_syscall_table` 的加载并沿用同一加载结果；白名单符号缺失或结构不符都报
    WARN/`INCOMPLETE`，不会静默放行。
 4. 永久 Gate 策略检查：检测 `ksu_permanent_gate_*` / `gate_template_*` 符号，以及
    `module_alloc` / `set_memory_x` / `set_memory_ro` / `set_memory_rw` 等运行期分配或修改
