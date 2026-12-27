@@ -173,7 +173,8 @@ interface SettingsRepository {
     fun setKernelUmountEnabled(enabled: Boolean): Boolean
 
     suspend fun getSelinuxHideStatus(): String
-    fun isSelinuxHideEnabled(): Boolean
+    suspend fun isSelinuxHideEnabled(): Boolean
+    fun isSelinuxHideActive(): Boolean
     fun setSelinuxHideEnabled(enabled: Boolean): Int
 
     suspend fun getAvcSpoofStatus(): String

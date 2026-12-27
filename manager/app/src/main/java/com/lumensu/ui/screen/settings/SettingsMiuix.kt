@@ -429,7 +429,11 @@ fun SettingPagerMiuix(
                                 "unsupported" -> stringResource(id = R.string.feature_status_unsupported_summary)
                                 "managed" -> stringResource(id = R.string.feature_status_managed_summary)
                                 "forced" -> stringResource(id = R.string.feature_status_forced_summary)
-                                else -> stringResource(id = R.string.settings_selinux_hide_summary)
+                                else -> if (uiState.isSelinuxHideEnabled != uiState.isSelinuxHideActive) {
+                                    stringResource(id = R.string.settings_selinux_hide_reboot_required)
+                                } else {
+                                    stringResource(id = R.string.settings_selinux_hide_summary)
+                                }
                             }
                             SwitchPreference(
                                 title = customText(CustomTextKey.SETTING_SELINUX_HIDE),
