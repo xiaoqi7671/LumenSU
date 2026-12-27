@@ -36,7 +36,7 @@ import sys
 from dataclasses import dataclass, field
 
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
-from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_REG
+from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
 from elftools.elf.elffile import ELFFile
 
 
@@ -45,6 +45,14 @@ LEGACY_RESOLVER_RE = re.compile(
     r"(kallsyms|find_kernel_symbol|find_symbol|resolve_symbol|lookup_symbol|sukisu_.*symbol|ksu_.*symbol|kallsyms_lookup_name)",
     re.I,
 )
+
+# Legacy CFI emulator result (not the same as Report status):
+# PASS   - the emulated check reached a ret (valid CFI target)
+# FAIL   - the emulated check reached the failure path (bl slowpath / failure handler)
+# UNKNOWN- unsupported/indeterminate instruction or condition; caller must not treat as PASS
+CFI_PASS = "PASS"
+CFI_FAIL = "FAIL"
+CFI_UNKNOWN = "UNKNOWN"
 
 
 @dataclass
@@ -56,6 +64,13 @@ class Issue:
 
 
 class Report:
+    """Result aggregation: only zero FAIL + zero WARN is a complete PASS.
+
+    WARN means the checker could not prove the property (runtime target,
+    unsupported instruction/condition, unchecked site, zero sites, ...).
+    Such a result is INCOMPLETE and CI must not accept it as PASS.
+    """
+
     def __init__(self, kmi: str, ko: pathlib.Path):
         self.kmi = kmi
         self.ko = ko
@@ -67,22 +82,38 @@ class Report:
     def warn(self, code: str, message: str, **details):
         self.issues.append(Issue("WARN", code, message, details))
 
+    def incomplete(self, code: str, message: str, **details):
+        self.issues.append(Issue("WARN", code, message, details))
+
     def info(self, code: str, message: str, **details):
         self.issues.append(Issue("INFO", code, message, details))
 
     def failures(self):
         return [x for x in self.issues if x.level == "FAIL"]
 
+    def warnings(self):
+        return [x for x in self.issues if x.level == "WARN"]
+
+    def status(self) -> str:
+        if self.failures():
+            return "FAIL"
+        if self.warnings():
+            return "INCOMPLETE"
+        return "PASS"
+
     def print(self):
         fails = self.failures()
-        warns = [x for x in self.issues if x.level == "WARN"]
+        warns = self.warnings()
         print(f"[cfi-check] KMI={self.kmi} ko={self.ko}")
         for issue in self.issues:
             print(f"[{issue.level}] {issue.code}: {issue.message}")
-        if fails:
+        status = self.status()
+        if status == "FAIL":
             print(f"[cfi-check] RESULT: FAIL ({len(fails)} failure(s), {len(warns)} warning(s))")
+        elif status == "INCOMPLETE":
+            print(f"[cfi-check] RESULT: INCOMPLETE ({len(warns)} unresolved warning(s))")
         else:
-            print(f"[cfi-check] RESULT: PASS ({len(warns)} warning(s))")
+            print("[cfi-check] RESULT: PASS")
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -146,6 +177,17 @@ def imm_value(insn, idx: int) -> int | None:
     return op.imm & 0xFFFFFFFFFFFFFFFF
 
 
+def ldr_base_disp(insn):
+    """Return (base_reg_name, displacement) for an ARM64 load/store MEM operand."""
+    if len(insn.operands) < 2:
+        return None
+    op = insn.operands[1]
+    if op.type != ARM64_OP_MEM:
+        return None
+    base = insn.reg_name(op.mem.base) if op.mem.base else None
+    return base, op.mem.disp
+
+
 def is_write_to(insn, target: str) -> bool:
     """Best-effort check whether instruction writes target x-register."""
     if not insn.operands:
@@ -160,7 +202,14 @@ def is_write_to(insn, target: str) -> bool:
 
 
 class LegacyCfiCheck:
-    """Emulator for legacy CFI __cfi_check(typeid, target)."""
+    """Emulator for legacy CFI __cfi_check(typeid, target).
+
+    Returns CFI_PASS / CFI_FAIL / CFI_UNKNOWN.  CFI_UNKNOWN is returned for
+    unsupported or indeterminate instructions/conditions and must bubble up as
+    INCOMPLETE, never as PASS or FAIL.
+    """
+
+    MASK = 0xFFFFFFFFFFFFFFFF
 
     def __init__(self, code: bytes, base: int):
         self.base = base
@@ -172,19 +221,52 @@ class LegacyCfiCheck:
         for insn in self.md.disasm(code, base):
             self.insns[insn.address] = insn
 
-    def check(self, typeid: int, target: int, max_steps: int = 200000) -> bool:
+    @staticmethod
+    def _shift_from_op_str(op_str: str) -> int:
+        sm = re.search(r"lsl\s+#(\d+)", op_str)
+        return int(sm.group(1)) if sm else 0
+
+    @staticmethod
+    def _eval_cond(cond: str, n: int, z: int, c: int, v: int) -> bool | None:
+        table = {
+            "eq": z == 1,
+            "ne": z == 0,
+            "cs": c == 1,
+            "hs": c == 1,
+            "cc": c == 0,
+            "lo": c == 0,
+            "mi": n == 1,
+            "pl": n == 0,
+            "vs": v == 1,
+            "vc": v == 0,
+            "hi": c == 1 and z == 0,
+            "ls": c == 0 or z == 1,
+            "ge": n == v,
+            "lt": n != v,
+            "gt": z == 0 and n == v,
+            "le": z == 1 or n != v,
+            "al": True,
+            "nv": False,
+        }
+        return table.get(cond)
+
+    def check(self, typeid: int, target: int, max_steps: int = 200000) -> str:
         x = [0] * 31
-        x[0] = typeid & 0xFFFFFFFFFFFFFFFF
-        x[1] = target & 0xFFFFFFFFFFFFFFFF
+        x[0] = typeid & self.MASK
+        x[1] = target & self.MASK
         pc = self.base
-        flags_n = flags_z = 0
-        cmp_a = cmp_b = 0
+        n = z = c = v = 0
 
         def get_reg(name):
             base = reg_base(name)
             if base and base.startswith("x"):
                 idx = int(base[1:])
                 return x[idx] if idx < 31 else 0
+            if base in ("xzr", "wzr"):
+                return 0
+            if base and base.startswith("w"):
+                idx = int(base[1:])
+                return (x[idx] & 0xFFFFFFFF) if idx < 31 else 0
             return 0
 
         def set_reg(name, val):
@@ -192,126 +274,203 @@ class LegacyCfiCheck:
             if base and base.startswith("x"):
                 idx = int(base[1:])
                 if idx < 31:
-                    x[idx] = val & 0xFFFFFFFFFFFFFFFF
+                    x[idx] = val & self.MASK
+            elif base and base.startswith("w"):
+                idx = int(base[1:])
+                if idx < 31:
+                    x[idx] = val & 0xFFFFFFFF
+
+        def op_val(insn, idx):
+            if idx >= len(insn.operands):
+                return None
+            op = insn.operands[idx]
+            if op.type == ARM64_OP_IMM:
+                return op.imm & self.MASK
+            if op.type == ARM64_OP_REG:
+                return get_reg(insn.reg_name(op.reg))
+            return None
+
+        def set_sub_flags(a, b):
+            nonlocal n, z, c, v
+            a &= self.MASK
+            b &= self.MASK
+            res = (a - b) & self.MASK
+            n = (res >> 63) & 1
+            z = 1 if res == 0 else 0
+            c = 1 if a >= b else 0
+            v = 1 if (((a ^ b) & (a ^ res)) >> 63) & 1 else 0
+
+        def set_add_flags(a, b):
+            nonlocal n, z, c, v
+            a &= self.MASK
+            b &= self.MASK
+            res = (a + b) & self.MASK
+            n = (res >> 63) & 1
+            z = 1 if res == 0 else 0
+            c = 1 if res < a else 0
+            v = 1 if (((~(a ^ b)) & (a ^ res)) >> 63) & 1 else 0
 
         for _ in range(max_steps):
             insn = self.insns.get(pc)
             if insn is None:
-                return False
+                return CFI_UNKNOWN
             m = insn.mnemonic
             nxt = pc + insn.size
-            if m in ("ret",):
-                return True
-            if m in ("bl",):
+            if m == "ret":
+                return CFI_PASS
+            if m == "bl":
                 # __cfi_check failure path tail-calls the slowpath/fail handler.
-                return False
-            if m in ("bti", "paciasp", "autiasp", "nop"):
+                return CFI_FAIL
+            if m in ("bti", "paciasp", "autiasp", "nop", "pacibsp", "autibsp"):
                 pc = nxt
                 continue
             if m == "b":
                 imm = imm_value(insn, 0)
                 if imm is None:
-                    return False
+                    return CFI_UNKNOWN
                 pc = imm
                 continue
             if m.startswith("b."):
                 cond = m[2:]
-                take = False
-                if cond == "eq":
-                    take = flags_z == 1
-                elif cond == "ne":
-                    take = flags_z == 0
-                elif cond == "le":
-                    take = flags_z == 1 or ((cmp_a - cmp_b) & (1 << 63)) != 0
-                elif cond == "gt":
-                    take = flags_z == 0 and ((cmp_a - cmp_b) & (1 << 63)) == 0
-                elif cond == "lo":
-                    take = cmp_a < cmp_b
-                elif cond == "ls":
-                    take = cmp_a <= cmp_b
-                elif cond == "hs":
-                    take = cmp_a >= cmp_b
-                elif cond == "hi":
-                    take = cmp_a > cmp_b
-                else:
-                    return False
+                take = self._eval_cond(cond, n, z, c, v)
+                if take is None:
+                    return CFI_UNKNOWN
                 if take:
                     imm = imm_value(insn, 0)
                     if imm is None:
-                        return False
+                        return CFI_UNKNOWN
                     pc = imm
                 else:
                     pc = nxt
                 continue
-            if m == "mov":
-                dst = reg_name(insn, 0)
-                if len(insn.operands) >= 2 and insn.operands[1].type == ARM64_OP_IMM:
-                    set_reg(dst, insn.operands[1].imm)
+            if m in ("cbz", "cbnz"):
+                val = op_val(insn, 0)
+                if val is None:
+                    return CFI_UNKNOWN
+                take = (val == 0) if m == "cbz" else (val != 0)
+                if take:
+                    imm = imm_value(insn, 1)
+                    if imm is None:
+                        return CFI_UNKNOWN
+                    pc = imm
                 else:
+                    pc = nxt
+                continue
+            if m in ("tbz", "tbnz"):
+                val = op_val(insn, 0)
+                bit = imm_value(insn, 1)
+                target_addr = imm_value(insn, 2)
+                if val is None or bit is None or target_addr is None:
+                    return CFI_UNKNOWN
+                take = ((val >> (bit & 63)) & 1) == 0 if m == "tbz" else ((val >> (bit & 63)) & 1) != 0
+                pc = target_addr if take else nxt
+                continue
+            if m in ("mov", "movz", "movn"):
+                dst = reg_name(insn, 0)
+                if dst is None:
+                    return CFI_UNKNOWN
+                op1 = insn.operands[1] if len(insn.operands) > 1 else None
+                if op1 is None:
+                    return CFI_UNKNOWN
+                if op1.type == ARM64_OP_REG:
                     src = reg_name(insn, 1)
+                    if src is None:
+                        return CFI_UNKNOWN
                     set_reg(dst, get_reg(src))
+                elif op1.type == ARM64_OP_IMM:
+                    imm = op1.imm & self.MASK
+                    shift = self._shift_from_op_str(insn.op_str)
+                    if m == "movn":
+                        # movn aliases are 16-bit immediates; full 32/64-bit
+                        # immediates are expressed as mov/movz-like values by capstone.
+                        if imm <= 0xFFFF:
+                            set_reg(dst, (~((imm << shift) & self.MASK)) & self.MASK)
+                        else:
+                            set_reg(dst, (~imm) & self.MASK)
+                    elif m == "movz" or shift:
+                        set_reg(dst, (imm << shift) & self.MASK)
+                    else:
+                        set_reg(dst, imm)
+                else:
+                    return CFI_UNKNOWN
                 pc = nxt
                 continue
             if m == "movk":
                 dst = reg_name(insn, 0)
                 imm = imm_value(insn, 1)
-                shift = 0
-                sm = re.search(r"lsl\s+#(\d+)", insn.op_str)
-                if sm:
-                    shift = int(sm.group(1))
+                if dst is None or imm is None:
+                    return CFI_UNKNOWN
+                shift = self._shift_from_op_str(insn.op_str)
                 val = get_reg(dst)
-                imm16 = (imm or 0) & 0xFFFF
-                mask = ~(0xFFFF << shift) & 0xFFFFFFFFFFFFFFFF
-                set_reg(dst, (val & mask) | (imm16 << shift))
+                mask = ~(0xFFFF << shift) & self.MASK
+                set_reg(dst, (val & mask) | (((imm & 0xFFFF) << shift) & self.MASK))
                 pc = nxt
                 continue
             if m == "adrp":
                 dst = reg_name(insn, 0)
                 imm = imm_value(insn, 1)
-                if imm is None:
-                    return False
+                if dst is None or imm is None:
+                    return CFI_UNKNOWN
                 set_reg(dst, imm)
                 pc = nxt
                 continue
-            if m in ("add", "sub"):
+            if m in ("add", "adds", "sub", "subs"):
                 dst = reg_name(insn, 0)
-                src = reg_name(insn, 1)
-                if len(insn.operands) >= 3 and insn.operands[2].type == ARM64_OP_IMM:
-                    rhs = imm_value(insn, 2) or 0
+                a = op_val(insn, 1)
+                b = op_val(insn, 2)
+                if dst is None or a is None or b is None:
+                    return CFI_UNKNOWN
+                if m.startswith("sub"):
+                    if m == "subs":
+                        set_sub_flags(a, b)
+                    val = (a - b) & self.MASK
                 else:
-                    rhs = get_reg(reg_name(insn, 2))
-                lhs = get_reg(src)
-                val = lhs + rhs if m == "add" else lhs - rhs
+                    if m == "adds":
+                        set_add_flags(a, b)
+                    val = (a + b) & self.MASK
                 set_reg(dst, val)
                 pc = nxt
                 continue
             if m == "ror":
                 dst = reg_name(insn, 0)
                 src = reg_name(insn, 1)
-                sh = imm_value(insn, 2) or 0
-                v = get_reg(src) & 0xFFFFFFFFFFFFFFFF
-                sh &= 63
-                set_reg(dst, (v >> sh) | ((v << ((64 - sh) & 63)) & 0xFFFFFFFFFFFFFFFF))
+                sh = imm_value(insn, 2)
+                if dst is None or src is None or sh is None:
+                    return CFI_UNKNOWN
+                sh = sh & 63
+                val = get_reg(src) & self.MASK
+                set_reg(dst, ((val >> sh) | (val << ((64 - sh) & 63))) & self.MASK)
                 pc = nxt
                 continue
-            if m == "cmp":
+            if m in ("cmp", "cmn", "tst"):
                 a_op, b_op = insn.operands[0], insn.operands[1]
                 if a_op.type == ARM64_OP_REG:
                     a = get_reg(reg_name(insn, 0))
+                elif a_op.type == ARM64_OP_IMM:
+                    a = a_op.imm & self.MASK
                 else:
-                    a = a_op.imm & 0xFFFFFFFFFFFFFFFF
+                    return CFI_UNKNOWN
                 if b_op.type == ARM64_OP_REG:
                     b = get_reg(reg_name(insn, 1))
+                elif b_op.type == ARM64_OP_IMM:
+                    b = b_op.imm & self.MASK
                 else:
-                    b = b_op.imm & 0xFFFFFFFFFFFFFFFF
-                cmp_a, cmp_b = a, b
-                res = (a - b) & 0xFFFFFFFFFFFFFFFF
-                flags_n = (res >> 63) & 1
-                flags_z = 1 if res == 0 else 0
+                    return CFI_UNKNOWN
+                if m == "cmp":
+                    set_sub_flags(a, b)
+                elif m == "cmn":
+                    set_add_flags(a, b)
+                else:  # tst = ands, C/V cleared, N/Z from result
+                    res = (a & b) & self.MASK
+                    n = (res >> 63) & 1
+                    z = 1 if res == 0 else 0
+                    c = 0
+                    v = 0
                 pc = nxt
                 continue
-            return False
-        return False
+            # Unsupported instruction: do not masquerade as a definite failure or pass.
+            return CFI_UNKNOWN
+        return CFI_UNKNOWN
 
 
 class ModuleElf:
@@ -394,11 +553,12 @@ class ModuleElf:
                 yield item
 
     def relocation_at_text(self, addr: int):
+        """Yield every .rela.text* relocation at addr (no type filtering)."""
         for sec_name, off, rtype, sym, addend in self.relocations():
             # Instruction relocations live in .rela.text / .rela.text.<func> for .text.
             if not sec_name.startswith(".rela.text"):
                 continue
-            if off == addr and rtype in (275, 277, 282, 283):
+            if off == addr:
                 yield sec_name, rtype, sym, addend
 
     def function_for(self, addr: int):
@@ -481,52 +641,87 @@ class ModuleElf:
             return None
         return text
 
+    # AArch64 relocation types used by ADRP + ADD/LDR address formation.
+    REL_ADRP_PAGE = (275, 276)  # ADR_PREL_PG_HI21, ADR_PREL_PG_HI21_NC
+    REL_ADDR_LO12 = (277, 278, 284, 285, 286)  # ADD_ABS_LO12_NC + LDST*_ABS_LO12_NC
+    REL_GOT = (311, 312)  # ADR_GOT_PAGE / LD64_GOT_LO12_NC (indirect load, not static address)
+
     def reloc_address_pair(self, xreg: str, idx: int):
-        """If instruction at idx is part of adrp/add or adrp/ldr pair targeting xreg,
-        return (target_addr, symbol_name_or_none, relocation_section_name, relocation_addend)
-        following relocations if available.  Also supports 'adrp xD; add xD,xD,#imm'."""
-        insn = self.insns[idx]
-        if insn.address == self.text_addr and idx == 0:
+        """Resolve exact relocation-backed ADRP+ADD/LDR pairs.
+
+        Returns (target_addr, symbol_name_or_none, rels) where rels is the list of
+        (section, rtype, sym, addend) tuples, or None when the pair is not backed
+        by a precise relocation pair.  Page values from capstone are never used
+        as a fallback because they cannot distinguish a real static address from
+        an unrelated register value; callers must treat None as UNKNOWN.
+        """
+        if idx < 0 or idx >= len(self.insns):
             return None
-        # Handle add/ldr that consumes previous adrp page in same reg or another reg.
-        if insn.mnemonic in ("add", "ldr", "ldrb", "ldrh", "ldrsw"):
-            base_reg = reg_base(reg_name(insn, 1)) if len(insn.operands) > 1 else None
-            if base_reg is None:
+        insn = self.insns[idx]
+        if insn.mnemonic not in ("add", "ldr", "ldrb", "ldrh", "ldrsw"):
+            return None
+        if insn.mnemonic == "add":
+            if len(insn.operands) < 2 or insn.operands[1].type != ARM64_OP_REG:
                 return None
-            # find previous adrp writing base_reg
-            j = idx - 1
-            while j >= 0 and idx - j <= 12:
-                prev = self.insns[j]
-                if is_write_to(prev, base_reg):
-                    if prev.mnemonic == "adrp":
-                        page = imm_value(prev, 1) or 0
-                        add = 0
-                        if insn.mnemonic == "add" and len(insn.operands) >= 3 and insn.operands[2].type == ARM64_OP_IMM:
-                            add = imm_value(insn, 2) or 0
-                        elif insn.mnemonic == "ldr":
-                            add = imm_value(insn, 2) or 0
-                        target = (page + add) & 0xFFFFFFFFFFFFFFFF
-                        # Relocations on add/ldr give section/addend; adrp reloc gives page symbol.
-                        rel_add = list(self.relocation_at_text(insn.address))
-                        rel_adrp = list(self.relocation_at_text(prev.address))
-                        rels = rel_add + rel_adrp
-                        if rel_add:
-                            # ADD_ABS_LO12_NC gives exact section offset relative to page.
-                            addend = rel_add[0][3]
-                            # Recompute page base from symbol if adrp relocation exists.
-                            if rel_adrp:
-                                sym0 = rel_adrp[0][2]
-                                # adrp relocation addend is page-high; combine via actual capstone page
-                                pass
-                            target = (page + (addend & 0xFFF)) & 0xFFFFFFFFFFFFFFFF
-                            # Capstone already applied lo12 in 'add'; but use relocation for exactness
-                        sym_name = None
-                        if rel_adrp:
-                            sym_name = rel_adrp[0][2].name or None
-                        return target, sym_name, rels
-                    break
-                j -= 1
-        return None
+            base_reg = reg_base(reg_name(insn, 1))
+        else:
+            mem = ldr_base_disp(insn)
+            if mem is None:
+                return None
+            base_reg = reg_base(mem[0])
+        if not base_reg:
+            return None
+        # Find the ADRP that defines base_reg within a short straight-line window.
+        j = idx - 1
+        adrp_idx = None
+        while j >= 0 and idx - j <= 12:
+            prev = self.insns[j]
+            if is_write_to(prev, base_reg):
+                if prev.mnemonic == "adrp":
+                    adrp_idx = j
+                break
+            j -= 1
+        if adrp_idx is None:
+            return None
+        adrp_insn = self.insns[adrp_idx]
+
+        rel_op = list(self.relocation_at_text(insn.address))
+        rel_page = list(self.relocation_at_text(adrp_insn.address))
+
+        # GOT loads are indirect pointer loads, not static addresses.
+        if any(r[1] in self.REL_ADDR_LO12 for r in rel_op):
+            lo_rel = [r for r in rel_op if r[1] in self.REL_ADDR_LO12]
+        else:
+            return None
+        if any(r[1] in self.REL_GOT for r in rel_op) or any(r[1] in self.REL_GOT for r in rel_page):
+            return None
+        page_rel = [r for r in rel_page if r[1] in self.REL_ADRP_PAGE]
+        if not page_rel:
+            return None
+
+        # Prefer the relocation that carries a named symbol; section relocations use addend.
+        chosen = lo_rel[0]
+        _, rtype, sym, addend = chosen
+        if sym is None:
+            return None
+        if sym.name and sym["st_value"]:
+            target = int(sym["st_value"]) + int(addend)
+        else:
+            # Local section symbol: addend is the offset within that section.
+            target = int(addend)
+
+        # Cross-check against the page relocation symbol when both are named;
+        # a mismatched pair means instruction rewriting or an unsupported encoding.
+        page_sym = page_rel[0][2]
+        if sym.name and page_sym is not None and page_sym.name:
+            if sym["st_shndx"] != page_sym["st_shndx"]:
+                return None
+        elif sym["st_shndx"] != page_sym["st_shndx"]:
+            return None
+
+        sym_name = sym.name or (page_sym.name if page_sym is not None else None) or None
+        rels = lo_rel + page_rel
+        return target, sym_name, rels
 
 
 # ---------------------------------------------------------------------------
@@ -615,24 +810,31 @@ def trace_reg(elf: ModuleElf, func_start: int, addr: int, reg: str, depth: int =
             return Prov("load", note=called or "call-result")
         if is_write_to(insn, target):
             m = insn.mnemonic
-            if m in ("mov", "movz"):
+            if m in ("mov", "movz", "movn"):
                 if len(insn.operands) >= 2 and insn.operands[1].type == ARM64_OP_IMM:
-                    return Prov("imm", value=insn.operands[1].imm)
+                    imm = insn.operands[1].imm & 0xFFFFFFFFFFFFFFFF
+                    shift = LegacyCfiCheck._shift_from_op_str(insn.op_str)
+                    if m == "movn":
+                        if imm <= 0xFFFF:
+                            imm = (~((imm << shift) & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+                        else:
+                            imm = (~imm) & 0xFFFFFFFFFFFFFFFF
+                    elif shift:
+                        imm = (imm << shift) & 0xFFFFFFFFFFFFFFFF
+                    return Prov("imm", value=imm)
                 src = reg_name(insn, 1)
                 if src:
                     return trace_reg(elf, func_start, insn.address, src, depth + 1)
                 return Prov("unknown")
-            if m in ("adrp",):
-                # look ahead for add/ldr consuming this reg
+            if m == "adrp":
+                # look ahead for add/ldr consuming this reg; only relocation-backed
+                # pairs are accepted.  An unresolved adrp is UNKNOWN, never static_addr.
                 if j + 1 < len(insns) and insns[j + 1].address < func_start + 0x100000:
-                    nxt = insns[j + 1]
                     target_pair = elf.reloc_address_pair(target, j + 1)
                     if target_pair:
                         taddr, sym_name, rels = target_pair
                         return Prov("static_addr", static_addr=taddr, reloc=rels, note=sym_name)
-                page = imm_value(insn, 1) or 0
-                rels = list(elf.relocation_at_text(insn.address))
-                return Prov("static_addr", static_addr=page, reloc=rels)
+                return Prov("unknown", note="unresolved_adrp")
             if m in ("add", "sub", "orr", "and") and not (m == "add" and len(insn.operands) >= 3 and insn.operands[2].type == ARM64_OP_REG):
                 # adrp/add pair or small immediate arithmetic; try static pair first
                 pair = elf.reloc_address_pair(target, j)
@@ -659,6 +861,93 @@ def trace_reg(elf: ModuleElf, func_start: int, addr: int, reg: str, depth: int =
     return Prov("unknown")
 
 
+def trace_imm_before(elf: ModuleElf, func_start: int, before_idx: int, reg: str,
+                     bits: int = 64, window: int = 48) -> int | None:
+    """Reconstruct an immediate value written to reg before insn index before_idx.
+
+    Handles mov/movz/movn and any number of later movk chunks.  Returns None
+    when the register is not initialized by immediates before before_idx (e.g.
+    it came from a load or a call); callers must treat None as unresolved.
+    """
+    mask = (1 << bits) - 1
+    target = reg_base(reg)
+    if target is None:
+        return None
+    chunks: dict[int, int] = {}
+    j = before_idx - 1
+    steps = 0
+    while j >= 0 and steps < window:
+        insn = elf.insns[j]
+        if insn.address < func_start:
+            break
+        if not is_write_to(insn, target):
+            j -= 1
+            steps += 1
+            continue
+        m = insn.mnemonic
+        if m == "movk":
+            imm = imm_value(insn, 1)
+            if imm is None:
+                return None
+            shift = LegacyCfiCheck._shift_from_op_str(insn.op_str)
+            if shift >= bits or shift % 16:
+                return None
+            chunks[shift] = imm & 0xFFFF
+            j -= 1
+            steps += 1
+            continue
+        if m in ("mov", "movz", "movn"):
+            if len(insn.operands) < 2:
+                return None
+            op1 = insn.operands[1]
+            if op1.type == ARM64_OP_REG:
+                src = reg_name(insn, 1)
+                if src is None:
+                    return None
+                src_base = reg_base(src)
+                if src_base in ("xzr", "wzr"):
+                    val = 0
+                else:
+                    val = trace_imm_before(elf, func_start, j, src, bits, window)
+                    if val is None:
+                        return None
+            elif op1.type == ARM64_OP_IMM:
+                imm = op1.imm & mask
+                shift = LegacyCfiCheck._shift_from_op_str(insn.op_str)
+                if shift >= bits:
+                    return None
+                if m == "movn":
+                    if imm <= 0xFFFF:
+                        val = (~((imm << shift) & mask)) & mask
+                    else:
+                        val = (~imm) & mask
+                elif m == "movz" or shift:
+                    val = (imm << shift) & mask
+                else:
+                    val = imm & mask
+            else:
+                return None
+            for sh, cv in chunks.items():
+                if sh + 16 <= bits:
+                    val = (val & ~(0xFFFF << sh)) | (cv << sh)
+            return val & mask
+        return None
+    # MOVK only: valid only if the recorded chunks cover every bit of the
+    # target width (e.g. low+high MOVK for a 32-bit KCFI hash).  A partial
+    # MOVK sequence leaves unknown bits and must stay unresolved.
+    coverage = 0
+    for sh in chunks:
+        if sh + 16 <= bits:
+            coverage |= 0xFFFF << sh
+    if chunks and coverage == mask:
+        val = 0
+        for sh, cv in chunks.items():
+            if sh + 16 <= bits:
+                val = (val & ~(0xFFFF << sh)) | (cv << sh)
+        return val & mask
+    return None
+
+
 def handle_legacy(elf: ModuleElf, meta: dict, symbols: dict, report: Report, emulator: LegacyCfiCheck | None):
     # instrumentation presence
     has_slowpath = any(n.startswith("__cfi_slowpath") for n in elf.symbols_by_name)
@@ -667,17 +956,29 @@ def handle_legacy(elf: ModuleElf, meta: dict, symbols: dict, report: Report, emu
         return
 
     checked = 0
+    total_relocs = 0
     runtime_targets = []
     for sec_name, off, rtype, sym, addend in elf.relocations():
-        if rtype != 283 or not sym.name.startswith("__cfi_slowpath"):
+        if rtype not in (282, 283):
             continue
+        if not (sym is not None and sym.name and sym.name.startswith("__cfi_slowpath")):
+            continue
+        total_relocs += 1
         call_addr = off
         fn = elf.function_for(call_addr)
         if not fn:
+            report.incomplete(
+                "legacy_site_outside_function",
+                f"__cfi_slowpath* 重定位 @0x{call_addr:x} 无法归属到模块函数，无法检查该调用点",
+            )
             continue
         func_start, func_end, func_name = fn
         idx = elf.insn_index.get(call_addr)
         if idx is None:
+            report.incomplete(
+                "legacy_site_not_disassembled",
+                f"{func_name} @0x{call_addr:x} 的 __cfi_slowpath* 调用点无法在反汇编中定位",
+            )
             continue
         # x1 holds target; find its provenance.
         p = trace_reg(elf, func_start, call_addr, "x1")
@@ -690,47 +991,88 @@ def handle_legacy(elf: ModuleElf, meta: dict, symbols: dict, report: Report, emu
                 # pick text symbol
                 cand = [c for c in cand if c[1] in "TtWw"] or cand
                 target_addr = cand[0][0]
-                if emulator and typeid is not None:
-                    ok = emulator.check(typeid, target_addr)
-                    if not ok:
-                        report.fail(
-                            "legacy_raw_kallsyms_call",
-                            f"{func_name} @0x{call_addr:x} 将 kallsyms/运行时解析得到的 {target_name} 原始地址 "
-                            f"0x{target_addr:x} 传入受 CFI 检查的间接调用；KMI 的 __cfi_check(typeid=0x{typeid:x}, target) 返回失败，"
-                            "严格 CFI 下会走 CFI failure panic",
-                            function=func_name, call_address=f"0x{call_addr:x}", target=target_name,
-                            target_address=f"0x{target_addr:x}", typeid=f"0x{typeid:x}",
-                        )
-                    else:
-                        report.info(
-                            "legacy_kallsyms_checked",
-                            f"{func_name} @0x{call_addr:x} 的 {target_name} 地址通过 KMI __cfi_check 校验",
-                        )
-                else:
+                if emulator is None or typeid is None:
+                    report.incomplete(
+                        "legacy_check_unresolved",
+                        f"{func_name} @0x{call_addr:x} 的运行时解析目标 {target_name} 缺少可用的 typeid 或 KMI __cfi_check 模拟器，无法判定",
+                    )
+                    continue
+                result = emulator.check(typeid, target_addr)
+                if result == CFI_FAIL:
                     report.fail(
                         "legacy_raw_kallsyms_call",
-                        f"{func_name} @0x{call_addr:x} 从 kallsyms/运行时解析取得 {target_name or '未知符号'} 原始地址后直接进行受 CFI 检查的间接调用；"
-                        "无法证明该原始地址在 __cfi_jt 中",
-                        function=func_name, call_address=f"0x{call_addr:x}", target=target_name or "?",
+                        f"{func_name} @0x{call_addr:x} 将 kallsyms/运行时解析得到的 {target_name} 原始地址 "
+                        f"0x{target_addr:x} 传入受 CFI 检查的间接调用；KMI 的 __cfi_check(typeid=0x{typeid:x}, target) 返回失败，"
+                        "严格 CFI 下会走 CFI failure panic",
+                        function=func_name, call_address=f"0x{call_addr:x}", target=target_name,
+                        target_address=f"0x{target_addr:x}", typeid=f"0x{typeid:x}",
                     )
+                elif result == CFI_PASS:
+                    report.info(
+                        "legacy_kallsyms_checked",
+                        f"{func_name} @0x{call_addr:x} 的 {target_name} 地址通过 KMI __cfi_check 校验",
+                    )
+                else:
+                    report.incomplete(
+                        "legacy_check_unknown",
+                        f"{func_name} @0x{call_addr:x} 的 __cfi_check 模拟返回 UNKNOWN（typeid=0x{typeid:x}, target=0x{target_addr:x}），无法证明安全",
+                        function=func_name, call_address=f"0x{call_addr:x}", target=target_name,
+                    )
+            elif target_name:
+                report.incomplete(
+                    "legacy_symbol_not_in_system_map",
+                    f"{func_name} @0x{call_addr:x} 运行时解析的符号 {target_name} 不在 KMI System.map 中，无法验证 __cfi_check",
+                    function=func_name, call_address=f"0x{call_addr:x}", target=target_name,
+                )
             else:
-                report.fail(
-                    "legacy_raw_kallsyms_call",
-                    f"{func_name} @0x{call_addr:x} 的 CFI 间接调用目标寄存器来自运行时符号解析"
-                    f"({p.call_symbol or p.note or 'kallsyms/resolver'})"
-                    f"{'，符号 ' + target_name if target_name else ''} 原始地址不保证是合法 CFI 跳板",
-                    function=func_name, call_address=f"0x{call_addr:x}", target=p.string or "",
+                report.incomplete(
+                    "legacy_resolver_unresolved",
+                    f"{func_name} @0x{call_addr:x} 的 CFI 间接调用目标来自运行时符号解析"
+                    f"({p.call_symbol or p.note or 'kallsyms/resolver'})，未能提取目标符号名",
+                    function=func_name, call_address=f"0x{call_addr:x}",
                 )
         elif p.kind == "static_addr":
             taddr = p.static_addr or 0
-            name = elf.symbol_at(taddr) if taddr else None
-            report.info("legacy_static_target", f"{func_name} @0x{call_addr:x} 目标静态可见: {name or hex(taddr)}")
+            name = p.note or elf.symbol_at(taddr) or hex(taddr)
+            if emulator is None or typeid is None:
+                report.incomplete(
+                    "legacy_static_check_unresolved",
+                    f"{func_name} @0x{call_addr:x} 静态目标 {name} 缺少可用的 typeid 或 __cfi_check 模拟器，未验证",
+                )
+                continue
+            result = emulator.check(typeid, taddr)
+            if result == CFI_FAIL:
+                report.fail(
+                    "legacy_static_target_fail",
+                    f"{func_name} @0x{call_addr:x} 的静态 CFI 调用目标 {name} (0x{taddr:x}) 未通过 KMI __cfi_check(typeid=0x{typeid:x})",
+                    function=func_name, call_address=f"0x{call_addr:x}", target=name,
+                    target_address=f"0x{taddr:x}", typeid=f"0x{typeid:x}",
+                )
+            elif result == CFI_PASS:
+                report.info(
+                    "legacy_static_target",
+                    f"{func_name} @0x{call_addr:x} 静态目标 {name} 通过 KMI __cfi_check 校验",
+                )
+            else:
+                report.incomplete(
+                    "legacy_check_unknown",
+                    f"{func_name} @0x{call_addr:x} 的静态目标 {name} (0x{taddr:x}) 的 __cfi_check 模拟返回 UNKNOWN，无法证明安全",
+                    function=func_name, call_address=f"0x{call_addr:x}", target=name,
+                )
         elif p.kind == "load":
             runtime_targets.append((func_name, call_addr))
-    report.info("legacy_slowpath_sites", f"共扫描 {checked} 个 __cfi_slowpath* 调用点")
+        else:
+            report.incomplete(
+                "legacy_unknown_target",
+                f"{func_name} @0x{call_addr:x} 的 CFI 调用目标来源无法解析（kind={p.kind}），不能静默通过",
+                function=func_name, call_address=f"0x{call_addr:x}",
+            )
+    report.info("legacy_slowpath_sites", f"共扫描 {checked}/{total_relocs} 个 __cfi_slowpath* 调用点")
+    if total_relocs == 0:
+        report.incomplete("legacy_no_sites", "未枚举到任何 __cfi_slowpath* 重定位调用点，覆盖范围无法确认")
     if runtime_targets:
         examples = ", ".join(f"{n}@0x{a:x}" for n, a in runtime_targets[:4])
-        report.warn(
+        report.incomplete(
             "legacy_runtime_target",
             f"{len(runtime_targets)} 个 CFI 间接调用通过结构体/全局指针运行时取得目标（如 {examples}）；"
             "离线无法证明其类型，需靠源码审查与真机/模拟验证覆盖",
@@ -739,77 +1081,107 @@ def handle_legacy(elf: ModuleElf, meta: dict, symbols: dict, report: Report, emu
 
 
 def extract_typeid_before(elf: ModuleElf, func_start: int, call_addr: int) -> int | None:
-    """Best-effort extract x0 typeid built with mov/movk before a call."""
+    """Extract x0 typeid built by mov/movz/movn/movk before a legacy CFI call."""
     idx = elf.insn_index.get(call_addr)
     if idx is None:
         return None
-    val = None
-    for j in range(idx - 1, max(-1, idx - 30), -1):
-        insn = elf.insns[j]
-        if insn.address < func_start:
+    return trace_imm_before(elf, func_start, idx, "x0", bits=64)
+
+
+def extract_kcfi_hash_before(elf: ModuleElf, func_start: int, idx: int):
+    """Extract the expected 32-bit KCFI hash from the check prefix before idx.
+
+    Looks for the full pattern in a short window: a -4(type-prefix) load, a
+    cmp against a register built with movz/mov/movn (+ optional movk chunks),
+    and a brk #0x8228 failure instruction before the indirect branch.
+    Returns (hash_or_None, reason) where reason is "ok", "unprotected" or
+    "incomplete".
+    """
+    window_start = max(0, idx - 14)
+    window = elf.insns[window_start:idx]
+    brk_rel = None
+    for r in range(len(window) - 1, -1, -1):
+        if window[r].mnemonic == "brk":
+            brk_rel = r
             break
-        if not is_write_to(insn, "x0"):
-            continue
-        if insn.mnemonic == "mov" and len(insn.operands) >= 2 and insn.operands[1].type == ARM64_OP_IMM:
-            imm = insn.operands[1].imm & 0xFFFFFFFFFFFFFFFF
-            if val is None:
-                val = imm
-            else:
-                # mov low bits; preserve higher bits already collected
-                val = (val & ~0xFFFF) | (imm & 0xFFFF)
-                if imm > 0xFFFF:
-                    val = imm
+    if brk_rel is None:
+        return None, "unprotected"
+    cmp_rel = None
+    for r in range(brk_rel - 1, -1, -1):
+        if window[r].mnemonic == "cmp" and len(window[r].operands) >= 2:
+            cmp_rel = r
             break
-        if insn.mnemonic == "movk":
-            imm = imm_value(insn, 1) or 0
-            sm = re.search(r"lsl\s+#(\d+)", insn.op_str)
-            shift = int(sm.group(1)) if sm else 0
-            if val is None:
-                val = 0
-            val = (val & ~(0xFFFF << shift)) | ((imm & 0xFFFF) << shift)
-            continue
-        # Any other write to x0 (e.g. mov x0, x19) invalidates typeid collection.
-        break
-    return val
+    if cmp_rel is None:
+        return None, "incomplete"
+    has_prefix_load = False
+    for wi in window[:cmp_rel]:
+        if wi.mnemonic in ("ldur", "ldr"):
+            mem = ldr_base_disp(wi)
+            if mem is not None and mem[1] == -4:
+                has_prefix_load = True
+                break
+    if not has_prefix_load:
+        return None, "incomplete"
+    cmp_insn = window[cmp_rel]
+    cmp_global_idx = window_start + cmp_rel
+    vals = set()
+    for oi in range(2):
+        op = cmp_insn.operands[oi]
+        if op.type == ARM64_OP_IMM:
+            vals.add(op.imm & 0xFFFFFFFF)
+        else:
+            rn = reg_name(cmp_insn, oi)
+            if not rn:
+                continue
+            v = trace_imm_before(elf, func_start, cmp_global_idx, rn, bits=32, window=48)
+            if v is not None:
+                vals.add(v & 0xFFFFFFFF)
+    if len(vals) != 1:
+        return None, "incomplete"
+    return next(iter(vals)), "ok"
 
 
 def handle_kcfi(elf: ModuleElf, meta: dict, symbols: dict, report: Report):
     if not any(n.startswith("__kcfi_typeid_") for n in elf.symbols_by_name):
         report.fail("kcfi_no_typeids", "KMI 为 KCFI，但模块没有 __kcfi_typeid_* 符号，可能未按 KCFI 编译")
     checked_sites = 0
+    total_indirect = 0
     checked_static = 0
     checked_kallsyms = 0
     for idx, insn in enumerate(elf.insns):
-        if insn.mnemonic != "blr":
+        if insn.mnemonic not in ("blr", "br"):
             continue
+        total_indirect += 1
         fn = elf.function_for(insn.address)
         if not fn:
+            report.incomplete(
+                "kcfi_branch_outside_function",
+                f"间接分支 {insn.mnemonic} @0x{insn.address:x} 不在已知模块函数内，无法检查 KCFI 前缀",
+            )
             continue
         func_start, func_end, func_name = fn
-        # Detect KCFI check prefix in the preceding instructions.
-        window = elf.insns[max(0, idx - 8):idx]
-        brk_idx = None
-        for k in range(len(window) - 1, -1, -1):
-            if window[k].mnemonic == "brk":
-                brk_idx = k
-                break
-        if brk_idx is None:
-            continue
-        # Expect form: ldur w16,[xT,#-4]; movk w17,...; movk w17,...; cmp w16,w17; b.eq; brk #0x8228; blr xT
-        hash_val = None
-        for k, wi in enumerate(window[:brk_idx + 1]):
-            if wi.mnemonic == "movk" and reg_name(wi, 0) in ("w17", "x17"):
-                imm = imm_value(wi, 1) or 0
-                sm = re.search(r"lsl\s+#(\d+)", wi.op_str)
-                shift = int(sm.group(1)) if sm else 0
-                if hash_val is None:
-                    hash_val = 0
-                hash_val = (hash_val & ~(0xFFFF << shift)) | ((imm & 0xFFFF) << shift)
+        hash_val, reason = extract_kcfi_hash_before(elf, func_start, idx)
         if hash_val is None:
+            if reason == "unprotected":
+                report.incomplete(
+                    "kcfi_unprotected_indirect_branch",
+                    f"{func_name} @0x{insn.address:x} 的 {insn.mnemonic} 前未发现 KCFI 检查前缀（brk #0x8228），不能静默通过",
+                    function=func_name, call_address=f"0x{insn.address:x}",
+                )
+            else:
+                report.incomplete(
+                    "kcfi_unresolved_hash",
+                    f"{func_name} @0x{insn.address:x} 的 {insn.mnemonic} 前 KCFI 检查前缀无法完整解析哈希",
+                    function=func_name, call_address=f"0x{insn.address:x}",
+                )
             continue
         checked_sites += 1
         target_reg = reg_base(reg_name(insn, 0))
         if not target_reg:
+            report.incomplete(
+                "kcfi_unknown_target_reg",
+                f"{func_name} @0x{insn.address:x} 的 {insn.mnemonic} 目标寄存器无法识别",
+            )
             continue
         p = trace_reg(elf, func_start, insn.address, target_reg)
         expected_bytes = struct.pack("<I", hash_val & 0xFFFFFFFF).hex()
@@ -817,6 +1189,12 @@ def handle_kcfi(elf: ModuleElf, meta: dict, symbols: dict, report: Report):
             taddr = p.static_addr
             checked_static += 1
             # module text target: verify KCFI hash prefix at target-4
+            if not (elf.text_addr <= taddr < elf.text_addr + elf.text_size):
+                report.incomplete(
+                    "kcfi_static_outside_module_text",
+                    f"{func_name} @0x{insn.address:x} 静态目标 0x{taddr:x} 不在模块 .text 中，无法离线读取 KCFI 前缀",
+                )
+                continue
             raw = elf.text_data[max(0, taddr - 4): taddr]
             if taddr >= 4 and len(raw) == 4:
                 got = raw.hex()
@@ -829,49 +1207,70 @@ def handle_kcfi(elf: ModuleElf, meta: dict, symbols: dict, report: Report):
                         target=f"0x{taddr:x}", expected=expected_bytes, actual=got,
                     )
             else:
-                report.warn("kcfi_static_no_prefix", f"{func_name} @0x{insn.address:x} 静态目标 0x{taddr:x} 缺少 -4 处类型哈希前缀")
+                report.incomplete(
+                    "kcfi_static_no_prefix",
+                    f"{func_name} @0x{insn.address:x} 静态目标 0x{taddr:x} 缺少 -4 处类型哈希前缀",
+                )
         elif p.kind == "resolver_call":
             target_name = p.string
-            if target_name:
-                checked_kallsyms += 1
-                cands = symbols.get(target_name, [])
-                typed = [c for c in cands if c[1] in "TtWw" and c[2] != "--------"]
-                if typed:
-                    got = typed[0][2]
-                    if got != expected_bytes:
-                        report.fail(
-                            "kcfi_kallsyms_mismatch",
-                            f"{func_name} @0x{insn.address:x} 通过运行时解析调用 {target_name}，"
-                            f"调用点类型哈希 {expected_bytes} 与 vmlinux 实际 {got} 不匹配",
-                            function=func_name, call_address=f"0x{insn.address:x}",
-                            target=target_name, expected=expected_bytes, actual=got,
-                        )
-                else:
-                    # If symbol is in System.map as text but has no hash prefix, target cannot pass KCFI.
-                    text_cands = [c for c in cands if c[1] in "TtWw"]
-                    if text_cands:
-                        report.fail(
-                            "kcfi_kallsyms_no_typeid",
-                            f"{func_name} @0x{insn.address:x} 运行时解析调用的 {target_name} 在 vmlinux 中缺少 KCFI 类型哈希前缀",
-                            function=func_name, call_address=f"0x{insn.address:x}", target=target_name,
-                        )
-                    else:
-                        report.warn(
-                            "kcfi_kallsyms_unknown_symbol",
-                            f"{func_name} @0x{insn.address:x} 运行时解析的符号 {target_name} 不在 System.map 文本符号中",
-                        )
-            else:
-                report.warn(
+            if not target_name:
+                report.incomplete(
                     "kcfi_runtime_resolver",
                     f"{func_name} @0x{insn.address:x} 的 KCFI 间接调用目标来自运行时解析({p.call_symbol or 'resolver'})，未能提取目标符号名",
                 )
+                continue
+            checked_kallsyms += 1
+            if target_name not in symbols:
+                report.incomplete(
+                    "kcfi_symbol_not_in_system_map",
+                    f"{func_name} @0x{insn.address:x} 运行时解析的符号 {target_name} 不在 KMI System.map 中，无法验证 KCFI 类型哈希",
+                    function=func_name, call_address=f"0x{insn.address:x}", target=target_name,
+                )
+                continue
+            cands = symbols[target_name]
+            typed = [c for c in cands if c[1] in "TtWw" and c[2] != "--------"]
+            if typed:
+                got = typed[0][2]
+                if got != expected_bytes:
+                    report.fail(
+                        "kcfi_kallsyms_mismatch",
+                        f"{func_name} @0x{insn.address:x} 通过运行时解析调用 {target_name}，"
+                        f"调用点类型哈希 {expected_bytes} 与 vmlinux 实际 {got} 不匹配",
+                        function=func_name, call_address=f"0x{insn.address:x}",
+                        target=target_name, expected=expected_bytes, actual=got,
+                    )
+            else:
+                text_cands = [c for c in cands if c[1] in "TtWw"]
+                if text_cands:
+                    report.fail(
+                        "kcfi_kallsyms_no_typeid",
+                        f"{func_name} @0x{insn.address:x} 运行时解析调用的 {target_name} 在 vmlinux 中缺少 KCFI 类型哈希前缀",
+                        function=func_name, call_address=f"0x{insn.address:x}", target=target_name,
+                    )
+                else:
+                    report.incomplete(
+                        "kcfi_kallsyms_unknown_symbol",
+                        f"{func_name} @0x{insn.address:x} 运行时解析的符号 {target_name} 不在 System.map 文本符号中",
+                    )
         elif p.kind == "load":
-            # Runtime pointer loaded from struct/global; cannot resolve offline.
-            pass
+            report.incomplete(
+                "kcfi_runtime_load_target",
+                f"{func_name} @0x{insn.address:x} 的 KCFI 间接调用目标在运行时由内存/全局加载取得，离线无法验证目标类型哈希",
+                function=func_name, call_address=f"0x{insn.address:x}",
+            )
+        else:
+            report.incomplete(
+                "kcfi_unknown_target",
+                f"{func_name} @0x{insn.address:x} 的 KCFI 间接调用目标来源无法解析（kind={p.kind}），不能静默通过",
+                function=func_name, call_address=f"0x{insn.address:x}",
+            )
     report.info(
         "kcfi_sites",
-        f"共扫描 {checked_sites} 个 KCFI 间接调用点（静态模块目标 {checked_static}，运行时解析符号 {checked_kallsyms}）",
+        f"共扫描 {total_indirect} 个间接分支，其中 {checked_sites} 个带 KCFI 检查前缀"
+        f"（静态模块目标 {checked_static}，运行时解析符号 {checked_kallsyms}）",
     )
+    if checked_sites == 0:
+        report.incomplete("kcfi_no_check_sites", "未识别到任何 KCFI 检查调用点，覆盖范围无法确认")
 
 
 def check_legacy_relocations(elf: ModuleElf, report: Report):
@@ -1029,20 +1428,28 @@ def main() -> int:
         elf.close()
 
     report.print()
+    status = report.status()
     if args.json:
         result = {
             "kmi": args.kmi,
             "ko": str(args.ko),
             "cfi_mode": meta.get("cfi_mode"),
             "cfi_enforced": meta.get("cfi_enforced"),
-            "status": "FAIL" if report.failures() else "PASS",
+            "status": status,
+            "failures": len(report.failures()),
+            "warnings": len(report.warnings()),
             "issues": [
                 {"level": i.level, "code": i.code, "message": i.message, "details": i.details}
                 for i in report.issues if i.level != "INFO"
             ],
         }
         args.json.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
-    return 1 if report.failures() else 0
+    # Exit codes: 0 = complete PASS, 1 = FAIL, 3 = INCOMPLETE, 2 = ERROR
+    if status == "PASS":
+        return 0
+    if status == "FAIL":
+        return 1
+    return 3
 
 
 if __name__ == "__main__":

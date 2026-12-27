@@ -160,6 +160,9 @@ jobs:
           python-version: '3.12'
       - name: Install offline CFI checker dependencies
         run: python3 -m pip install --quiet pyelftools==0.32 capstone==5.0.7
+
+      - name: Run offline CFI checker unit tests
+        run: python3 tools/test_cfi_check.py -v
       - name: Download kernelsu.ko for ${{ matrix.kmi }}
         uses: actions/download-artifact@v4
         with:
@@ -173,6 +176,15 @@ jobs:
             --kmi "${{ matrix.kmi }}" \
             --ko "lkm-check/${{ matrix.kmi }}_kernelsu.ko" \
             --json "cfi-${{ matrix.kmi }}.json"
+          python3 - "${{ matrix.kmi }}" <<'PY'
+          import json, sys
+          kmi = sys.argv[1]
+          with open(f"cfi-{kmi}.json") as f:
+              result = json.load(f)
+          if result.get("status") != "PASS":
+              sys.exit(f"cfi-check for {kmi} did not reach complete PASS: {result.get('status')}")
+          print(f"cfi-check {kmi}: complete PASS")
+          PY
 
   compile-manager:
     needs: version
