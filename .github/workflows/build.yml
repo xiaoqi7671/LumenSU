@@ -1,5 +1,10 @@
 name: Build LumenSU (GitHub)
 
+env:
+  KSU_PACKAGE_NAME: com.lumensu
+  KSU_EXPECTED_SIZE: "0x311"
+  KSU_EXPECTED_HASH: e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8
+
 # 自包含的 GitHub-hosted 构建流程：
 # - 用同一份 fork 版本号重建 arm64 的内嵌 LKM、四 ABI ksud 和四 ABI manager release APK
 # - 内置 Zygisk / ksuinit 使用 .github/ci-assets 里的预构建包
@@ -27,6 +32,7 @@ on:
       - 'Cargo.lock'
       - 'repack_apk.py'
       - 'split_apk_by_arch.py'
+      - 'tools/**'
 
 permissions:
   contents: read
@@ -112,9 +118,9 @@ jobs:
           cd kernel
           set -- CONFIG_KSU=m CONFIG_KPM=y CC=clang \
             "KSU_VERSION=${KSU_VERSION_CODE}" \
-            "KSU_PACKAGE_NAME=com.lumensu" \
-            "KSU_EXPECTED_SIZE=0x311" \
-            "KSU_EXPECTED_HASH=e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8"
+            "KSU_PACKAGE_NAME=${KSU_PACKAGE_NAME}" \
+            "KSU_EXPECTED_SIZE=${KSU_EXPECTED_SIZE}" \
+            "KSU_EXPECTED_HASH=${KSU_EXPECTED_HASH}"
           build_ref="${SOURCE_REF:-${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}}"
           if [ -n "$build_ref" ] && [ "$build_ref" != HEAD ]; then
             set -- "$@" "KSU_BUILD_REF=${build_ref}"
@@ -125,8 +131,8 @@ jobs:
           cp kernelsu.ko "${out}/${KMI}_kernelsu.ko"
           llvm-strip -d "${out}/${KMI}_kernelsu.ko"
           grep -aFq "welcome to KernelSU version ${KSU_VERSION_CODE}" "${out}/${KMI}_kernelsu.ko"
-          grep -aFq "com.lumensu" "${out}/${KMI}_kernelsu.ko"
-          grep -aFq "e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" "${out}/${KMI}_kernelsu.ko"
+          grep -aFq "${KSU_PACKAGE_NAME}" "${out}/${KMI}_kernelsu.ko"
+          grep -aFq "${KSU_EXPECTED_HASH}" "${out}/${KMI}_kernelsu.ko"
           ls -lh "${out}/${KMI}_kernelsu.ko"
 
       - name: Upload kernelsu.ko
@@ -137,8 +143,55 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  cfi-check:
+    needs: [build-lkm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18-kg5
+          - android17-6.18-kg6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.ref }}
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install offline CFI checker dependencies
+        run: python3 -m pip install --quiet pyelftools==0.32 capstone==5.0.7
+
+      - name: Download kernelsu.ko for ${{ matrix.kmi }}
+        uses: actions/download-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: lkm-check
+
+      - name: Offline CFI check (${{ matrix.kmi }})
+        run: |
+          set -eux
+          python3 tools/verify_cfi_data.py
+          python3 tools/cfi_check.py \
+            --kmi "${{ matrix.kmi }}" \
+            --ko "lkm-check/${{ matrix.kmi }}_kernelsu.ko" \
+            --json "cfi-${{ matrix.kmi }}.json"
+
   build-android:
-    needs: [version, build-lkm]
+    needs: [version, build-lkm, cfi-check]
     # Trusted/release build only (push to main or manual workflow_dispatch).
     # Configure this GitHub Environment with required reviewers and a deployment
     # branch rule limited to main, and store the four signing secrets as
@@ -238,7 +291,8 @@ jobs:
           test "$(ls lkm-assets/*_kernelsu.ko | wc -l)" -eq 9
           for ko in lkm-assets/*_kernelsu.ko; do
             grep -aFq "welcome to KernelSU version ${VERSION_CODE}" "$ko"
-            grep -aFq "e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" "$ko"
+            grep -aFq "${KSU_PACKAGE_NAME}" "$ko"
+            grep -aFq "${KSU_EXPECTED_HASH}" "$ko"
           done
           ls -la userspace/ksud/bin/aarch64
 
@@ -441,6 +495,19 @@ jobs:
             test "$(echo "$libs" | awk "/lib\\/${abi}\\/.*\\.so$/ {n++} END{print n+0}")" -eq "${expected_so_count[$abi]}"
             embedded_sha="$(unzip -p "$apk" "lib/${abi}/${KSUD_LIB}" | sha256sum | cut -d' ' -f1)"
             test "$embedded_sha" = "$(sha256sum "dist/${ksud_names[$abi]}" | cut -d' ' -f1)"
+            python3 tools/verify_bundle.py \
+              --apk "$apk" \
+              --abi "$abi" \
+              --ksud-lib-name "$KSUD_LIB" \
+              --ksud-standalone "dist/${ksud_names[$abi]}" \
+              --version-code "$VERSION_CODE" \
+              --package-name "$KSU_PACKAGE_NAME" \
+              --app-label LumenSU \
+              --expected-cert-size "$KSU_EXPECTED_SIZE" \
+              --expected-cert-sha256 "$KSU_EXPECTED_HASH" \
+              --aapt2 "$bt/aapt2" \
+              --lkm lkm-assets \
+              --expected-so-count "${expected_so_count[$abi]}"
             for f in "$apk" "dist/${ksud_names[$abi]}"; do
               echo "| $(basename "$f") | $(sha256sum "$f" | cut -d' ' -f1) |" >> "$GITHUB_STEP_SUMMARY"
             done

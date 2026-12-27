@@ -1,0 +1,98 @@
+{
+  "schema": 1,
+  "source_repository": "https://github.com/Ylarod/ddk-prebuilts",
+  "full_image_prefix": "ghcr.io/ylarod/ddk",
+  "packer": "tools/pack_cfi_data.py",
+  "kmis": [
+    {
+      "kmi": "android12-5.10",
+      "image": "ghcr.io/ylarod/ddk:android12-5.10-20260828",
+      "cfi_mode": "legacy",
+      "cfi_enforced": true,
+      "vmlinux_sha256": "871677a782d9b6e51d766c2cae5bac7ed2939e66270f4bbbbb4b578bf95584db",
+      "system_map_sha256": "fbf3b889272a04232f9c0591b7b57e87b7be8c5547c317a3ba475f68ddf7b347",
+      "symbol_count": 139444,
+      "kcfi_typed_symbol_count": 0
+    },
+    {
+      "kmi": "android13-5.10",
+      "image": "ghcr.io/ylarod/ddk:android13-5.10-20260828",
+      "cfi_mode": "legacy",
+      "cfi_enforced": true,
+      "vmlinux_sha256": "b37282d09d3c7b97c372266c4f3de0e558938906bba5433374bb8bd23916d8d3",
+      "system_map_sha256": "abe0b4cfaebbfbf8b11d1d0306e8ea9ef0cacc0eed6d7baeefc92936a5da20f6",
+      "symbol_count": 187321,
+      "kcfi_typed_symbol_count": 0
+    },
+    {
+      "kmi": "android13-5.15",
+      "image": "ghcr.io/ylarod/ddk:android13-5.15-20260828",
+      "cfi_mode": "legacy",
+      "cfi_enforced": true,
+      "vmlinux_sha256": "68685534884d00f956813d9259055a4f14e9f738d2d6af29cce71dd28115b936",
+      "system_map_sha256": "8e6fb408dcbf6050c718fbf957650edd01d5dbcebe9551894d21cc8b9564a894",
+      "symbol_count": 189205,
+      "kcfi_typed_symbol_count": 0
+    },
+    {
+      "kmi": "android14-5.15",
+      "image": "ghcr.io/ylarod/ddk:android14-5.15-20260828",
+      "cfi_mode": "legacy",
+      "cfi_enforced": true,
+      "vmlinux_sha256": "d00b7472f41385d2f1aeb638eaf198c54de4f07f2b1de5fbada289aa191e94d8",
+      "system_map_sha256": "6e3c76972d3b032cf351da8f87905112c769e8e599d71c08294621fc27cdef39",
+      "symbol_count": 175989,
+      "kcfi_typed_symbol_count": 0
+    },
+    {
+      "kmi": "android14-6.1",
+      "image": "ghcr.io/ylarod/ddk:android14-6.1-20260828",
+      "cfi_mode": "kcfi",
+      "cfi_enforced": true,
+      "vmlinux_sha256": "def8e8abd9d2afb9b7af69ea9c9ebdc3d6ce14bd121d9d8d68522b71033256d2",
+      "system_map_sha256": "6ac6a6fd7e3ea3cb5867385c11429e467bdc2c782f3e77978b5d2f2e78dea5d6",
+      "symbol_count": 114166,
+      "kcfi_typed_symbol_count": 60317
+    },
+    {
+      "kmi": "android15-6.6",
+      "image": "ghcr.io/ylarod/ddk:android15-6.6-20260828",
+      "cfi_mode": "kcfi",
+      "cfi_enforced": true,
+      "vmlinux_sha256": "6b0c69b04b779164fe26921e181748364de47f191cd0183ad653cdc8c4e19ac5",
+      "system_map_sha256": "b5f1da7bb6260cceaffd8bf3df9067fccfac25b784055c926c205abea660f14e",
+      "symbol_count": 117307,
+      "kcfi_typed_symbol_count": 63500
+    },
+    {
+      "kmi": "android16-6.12",
+      "image": "ghcr.io/ylarod/ddk:android16-6.12-20260828",
+      "cfi_mode": "kcfi",
+      "cfi_enforced": true,
+      "vmlinux_sha256": "8572b919c7c329c10682a5ee7ee323506b97318aba9a0b6eb51642ebbcea1b75",
+      "system_map_sha256": "149761495df6b7279ea1187f0f3750ca518157f1cfe1ca389feee8003544f4ac",
+      "symbol_count": 139009,
+      "kcfi_typed_symbol_count": 69270
+    },
+    {
+      "kmi": "android17-6.18-kg5",
+      "image": "ghcr.io/ylarod/ddk:android17-6.18-kg5-20261202",
+      "cfi_mode": "kcfi",
+      "cfi_enforced": true,
+      "vmlinux_sha256": "e212e97093ef515167981486c6365ab9eb5d1a31dd17aef7fc51bec1a4f065ab",
+      "system_map_sha256": "6e0566529e8549045f62e89ec7095f01ee9f444ce7e2f2c9c12d32ecc756d95c",
+      "symbol_count": 158816,
+      "kcfi_typed_symbol_count": 70035
+    },
+    {
+      "kmi": "android17-6.18-kg6",
+      "image": "ghcr.io/ylarod/ddk:android17-6.18-kg6-20261202",
+      "cfi_mode": "kcfi",
+      "cfi_enforced": true,
+      "vmlinux_sha256": "c69b81770aa74582e99b6ea8f14701b523a2ed882444dfda13aa6fa7187a6548",
+      "system_map_sha256": "efc65ade44395ec128e5ce29fe54276fa3da54cc77b96c55fd3e813560f97ded",
+      "symbol_count": 166681,
+      "kcfi_typed_symbol_count": 70500
+    }
+  ]
+}

@@ -221,8 +221,8 @@ KSU_PACKAGE_NAME ?= com.lumensu
 else
 KSU_PACKAGE_NAME ?= com.lumensu.pr
 endif
-KSU_EXPECTED_SIZE ?= 0x35c
-KSU_EXPECTED_HASH ?= 947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef
+KSU_EXPECTED_SIZE ?= 0x311
+KSU_EXPECTED_HASH ?= e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8
 
 $(info -- KernelSU Manager package name: $(KSU_PACKAGE_NAME))
 $(info -- KernelSU Manager signature size: $(KSU_EXPECTED_SIZE))

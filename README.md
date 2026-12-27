@@ -23,3 +23,6 @@ LumenSU is a community fork of SukiSU-Nova. It keeps the original project's GPL-
 
 - [Latest release (APK)](https://github.com/xiaoqi7671/LumenSU/releases/latest)
 - [All releases](https://github.com/xiaoqi7671/LumenSU/releases)
+## Development and verification
+
+- Offline CFI compatibility check, packed DDK metadata and ksud/manager signature verification: [docs/cfi-offline-check.md](docs/cfi-offline-check.md)

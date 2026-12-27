@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "kmi": "android14-6.1",
+  "cfi_mode": "kcfi",
+  "cfi_enforced": true,
+  "config": {
+    "CONFIG_CFI_CLANG": true,
+    "CONFIG_CFI_CLANG_SHADOW": false,
+    "CONFIG_CFI": false,
+    "CONFIG_CFI_PERMISSIVE": false,
+    "CONFIG_CFI_ICALL_NORMALIZE_INTEGERS": false,
+    "CONFIG_KCFI": false,
+    "CONFIG_ARM64_BTI": true,
+    "CONFIG_ARM64_PTR_AUTH": true,
+    "CONFIG_LTO_CLANG": false,
+    "CONFIG_LTO_CLANG_FULL": false,
+    "CONFIG_LTO_CLANG_THIN": false
+  },
+  "vmlinux_sha256": "def8e8abd9d2afb9b7af69ea9c9ebdc3d6ce14bd121d9d8d68522b71033256d2",
+  "system_map_sha256": "6ac6a6fd7e3ea3cb5867385c11429e467bdc2c782f3e77978b5d2f2e78dea5d6",
+  "symbol_count": 114166,
+  "kcfi_typed_symbol_count": 60317,
+  "resources": {
+    "symbols": {
+      "file": "symbols.xz",
+      "sha256": "29608cfa6710eebe632782afa391bf03a12e3eeb1e46fefee069bea4b2afe854"
+    },
+    "config": {
+      "file": "config.xz",
+      "sha256": "95136e6950048c58b512c315fc67eae3cf5db2bfbde04ccd246d37a1e01124cd"
+    }
+  }
+}
