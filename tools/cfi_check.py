@@ -460,14 +460,62 @@ def _direct_branch_target(insn) -> int | None:
     return imm_value(insn, op_idx)
 
 
+def _cfg_successors(insn, func_start: int, func_end: int, addr_to_insn):
+    """Return (successors, provable) for one instruction in a bounded function CFG.
+
+    Control-transfer targets inside [func_start, func_end) must be decoded
+    instructions. A target in that range that is not in addr_to_insn is an
+    unknown internal successor and invalidates the proof. Targets outside the
+    function are treated as normal exits. Unknown indirect branches are not
+    modeled and return provable=False.
+    """
+    m = insn.mnemonic
+    if m in ("ret", "brk", "hlt", "eret"):
+        return [], True
+    if m == "br" or m in ("braa", "brab", "braaz", "brabz",
+                          "blraa", "blrab", "blraaz", "blrabz"):
+        return [], False
+
+    successors = []
+
+    def add_target(target: int):
+        if func_start <= target < func_end:
+            if target not in addr_to_insn:
+                return False
+            successors.append(target)
+        # Outside-function targets are normal exits/tail calls.
+        return True
+
+    fallthrough = insn.address + 4
+    if m == "b":
+        target = _direct_branch_target(insn)
+        if target is None:
+            return [], False
+        return [target], add_target(target)
+    if m == "bl" or m == "blr":
+        # Calls return to the following instruction; call target is not a CFG
+        # successor in this function (and blr may target another function).
+        if not add_target(fallthrough):
+            return [], False
+        return successors, True
+    if m.startswith("b.") or m in ("cbz", "cbnz", "tbz", "tbnz"):
+        target = _direct_branch_target(insn)
+        if target is None:
+            return [], False
+        ok = add_target(target)
+        if not ok:
+            return [], False
+        if not add_target(fallthrough):
+            return [], False
+        return successors, True
+    if not add_target(fallthrough):
+        return [], False
+    return successors, True
+
+
 def _guard_dominates_branch(elf: ModuleElf, func_start: int, func_end: int,
                             guard_cmp_addr: int, branch_idx: int) -> bool:
-    """Prove every path from function entry to `br` executes the guard cmp.
-
-    Only direct control flow inside the current function is modeled. Encountering
-    another indirect branch before proving the target means dominance cannot be
-    established, so the answer is conservatively False.
-    """
+    """Prove every path from function entry to `br` executes the guard cmp."""
     insns = elf.insns
     branch_addr = insns[branch_idx].address
     addr_to_insn = {
@@ -481,6 +529,7 @@ def _guard_dominates_branch(elf: ModuleElf, func_start: int, func_end: int,
     visited = set()
     while queue:
         addr = queue.pop()
+        # Paths that execute the guard cmp are dominated by it and not searched.
         if addr == guard_cmp_addr:
             continue
         if addr in visited:
@@ -488,78 +537,153 @@ def _guard_dominates_branch(elf: ModuleElf, func_start: int, func_end: int,
         visited.add(addr)
         if addr == branch_addr:
             return False
-        insn = addr_to_insn[addr]
-        m = insn.mnemonic
-        if m in ("ret", "brk", "hlt", "eret"):
-            continue
-        if m == "br":
-            # A different indirect branch could jump anywhere inside the function.
+        insn = addr_to_insn.get(addr)
+        if insn is None:
             return False
-
-        successors = []
-        fallthrough = addr + 4
-
-        def add_successor(target):
-            # Paths that execute the guard cmp are dominated by it and need not
-            # be searched. Reaching the target br without crossing this address
-            # means the guard does not dominate it.
-            if target in addr_to_insn and target != guard_cmp_addr:
-                successors.append(target)
-
-        if m == "b":
-            target = _direct_branch_target(insn)
-            if target is None:
-                return False
-            add_successor(target)
-        elif m == "bl":
-            add_successor(fallthrough)
-        elif m.startswith("b.") or m in ("cbz", "cbnz", "tbz", "tbnz"):
-            target = _direct_branch_target(insn)
-            if target is None:
-                return False
-            add_successor(target)
-            add_successor(fallthrough)
-        else:
-            # Regular ALU/load/store instructions and calls that return fall through.
-            add_successor(fallthrough)
-        queue.extend(successors)
+        successors, ok = _cfg_successors(insn, func_start, func_end, addr_to_insn)
+        if not ok:
+            return False
+        for target in successors:
+            if target != guard_cmp_addr:
+                queue.append(target)
     return True
+
+
+def _taken_path_reenters_branch(elf: ModuleElf, func_start: int, func_end: int,
+                                taken_target: int, branch_addr: int) -> bool:
+    """Return True if the guard taken path can reach br or cannot be proven safe."""
+    insns = elf.insns
+    addr_to_insn = {
+        insn.address: insn for insn in insns
+        if func_start <= insn.address < func_end
+    }
+    if taken_target not in addr_to_insn:
+        return True
+    queue = [taken_target]
+    visited = set()
+    while queue:
+        addr = queue.pop()
+        if addr == branch_addr:
+            return True
+        if addr in visited:
+            continue
+        visited.add(addr)
+        insn = addr_to_insn.get(addr)
+        if insn is None:
+            return True
+        successors, ok = _cfg_successors(insn, func_start, func_end, addr_to_insn)
+        if not ok:
+            return True
+        queue.extend(successors)
+    return False
+
+
+def _written_dest_names(insn, reg_base_name: str) -> list[str]:
+    m = insn.mnemonic
+    if m in ("ldp", "ldnp"):
+        indices = (0, 1)
+    else:
+        indices = (0,)
+    names = []
+    for oi in indices:
+        name = reg_name(insn, oi)
+        if reg_base(name) == reg_base_name:
+            names.append(name)
+    return names
+
+
+def _call_preserves_index_reg(reg_base_name: str) -> bool:
+    # AAPCS64 callee-saved x19-x28. Caller-saved x0-x17/x30 are clobbered;
+    # x18 is platform-specific and not assumed preserved; x29 conservatively
+    # treated as clobbered for index provenance.
+    return re.fullmatch(r"x(?:19|2[0-8])", reg_base_name) is not None
 
 
 def _nearest_reg_write_is_32bit(elf: ModuleElf, func_start: int,
                                 before_idx: int, reg_base_name: str) -> bool:
     """Prove the nearest write to reg_base_name before before_idx is a Wn write.
 
-    AArch64 32-bit destinations zero-extend into the full X register, whereas an
-    Xn destination does not. Scanning stops at the nearest physical-register
-    write, so later 64-bit definitions cannot be ignored.
+    Calls clobber caller-saved registers (including x18, which is platform
+    specific) and are not crossed for invalidated registers. Other control
+    transfers are not modelled by this linear helper and cause rejection.
     """
     insns = elf.insns
     for k in range(before_idx - 1, -1, -1):
         insn = insns[k]
         if insn.address < func_start:
             break
+        m = insn.mnemonic
+        if m in ("bl", "blr"):
+            if not _call_preserves_index_reg(reg_base_name):
+                return False
+            continue
+        if (m in ("b", "br", "ret", "cbz", "cbnz", "tbz", "tbnz", "brk", "hlt", "eret")
+                or m.startswith("b.")):
+            return False
         if reg_base_name not in written_gp_regs(insn):
             continue
-        dest_indices = (0, 1) if insn.mnemonic in ("ldp", "ldnp") else (0,)
-        names = [
-            reg_name(insn, oi) for oi in dest_indices
-            if reg_base(reg_name(insn, oi)) == reg_base_name
-        ]
+        names = _written_dest_names(insn, reg_base_name)
         return bool(names) and all(name.startswith("w") for name in names)
     return False
 
 
-def _jump_table_index_width_proven(elf: ModuleElf, func_start: int,
+def _reg_zero_extended_at_cmp(elf: ModuleElf, func_start: int, func_end: int,
+                              cmp_idx: int, idx_reg: str) -> bool:
+    """Must-prove idx_reg was produced by a 32-bit write on every path to cmp."""
+    insns = elf.insns
+    if not (0 <= cmp_idx < len(insns)):
+        return False
+    cmp_addr = insns[cmp_idx].address
+    addr_to_insn = {
+        insn.address: insn for insn in insns
+        if func_start <= insn.address < func_end
+    }
+    if func_start not in addr_to_insn or cmp_addr not in addr_to_insn:
+        return False
+
+    # state True = current value came from a 32-bit Wn write (high bits zero).
+    in_states = {func_start: False}
+    queue = [func_start]
+
+    def transfer(state: bool, insn) -> bool:
+        m = insn.mnemonic
+        if m in ("bl", "blr"):
+            if _call_preserves_index_reg(idx_reg):
+                return state
+            return False
+        if idx_reg in written_gp_regs(insn):
+            names = _written_dest_names(insn, idx_reg)
+            return bool(names) and all(name.startswith("w") for name in names)
+        return state
+
+    while queue:
+        addr = queue.pop()
+        state = in_states[addr]
+        if addr == cmp_addr:
+            continue
+        insn = addr_to_insn.get(addr)
+        if insn is None:
+            return False
+        out_state = transfer(state, insn)
+        successors, ok = _cfg_successors(insn, func_start, func_end, addr_to_insn)
+        if not ok:
+            return False
+        for target in successors:
+            if target not in in_states:
+                in_states[target] = out_state
+                queue.append(target)
+            else:
+                merged = in_states[target] and out_state
+                if merged != in_states[target]:
+                    in_states[target] = merged
+                    queue.append(target)
+    return in_states.get(cmp_addr) is True
+
+
+def _jump_table_index_width_proven(elf: ModuleElf, func_start: int, func_end: int,
                                    guard_cmp_idx: int, cmp_insn,
                                    load_insn, memop, idx_reg: str) -> bool:
-    """Prove the compare operand and address index have equal numeric range.
-
-    Capstone 5.0.7 represents an explicit `[xBase, wIdx, uxtw]` as a W register
-    in mem.index with operand.ext=ARM64_EXT_UXTW. A plain `[xBase, xIdx]` has
-    mem.index as X register and ext=ARM64_EXT_INVALID. Unknown extension modes
-    are rejected.
-    """
+    """Prove the compare operand and address index have equal numeric range."""
     cmp_name = reg_name(cmp_insn, 0)
     idx_name = load_insn.reg_name(memop.mem.index) if (
         memop is not None and memop.mem.index
@@ -576,14 +700,11 @@ def _jump_table_index_width_proven(elf: ModuleElf, func_start: int,
         if idx_is_w:
             # Explicit UXTW supplies the 32-bit zero extension by itself.
             return ext == ARM64_EXT_UXTW
-        # cmp Wn followed by a full 64-bit Xn index is only safe if the nearest
-        # definition of Xn was a 32-bit Wn destination (zero-extending write).
         if ext != ARM64_EXT_INVALID:
             return False
-        return _nearest_reg_write_is_32bit(elf, func_start, guard_cmp_idx, idx_reg)
+        return _reg_zero_extended_at_cmp(elf, func_start, func_end, guard_cmp_idx, idx_reg)
 
-    # cmp Xn must pair with a full 64-bit Xn index and no sign/zero extension
-    # that would change the numeric value.
+    # cmp Xn must pair with a full 64-bit Xn index and no sign/zero extension.
     return not idx_is_w and ext == ARM64_EXT_INVALID
 
 
@@ -638,6 +759,9 @@ def _jump_table_entry_count(elf: ModuleElf, func_start: int, func_end: int,
     }
     if guard_target is None or guard_target not in func_addrs or guard_target <= branch_addr:
         return None
+    # The taken (out-of-range) path must not be able to re-enter the dispatch br.
+    if _taken_path_reenters_branch(elf, func_start, func_end, guard_target, branch_addr):
+        return None
 
     # The dispatch sequence must be straight-line from the guard to the final
     # indirect branch; any intervening control transfer invalidates the proof.
@@ -656,7 +780,7 @@ def _jump_table_entry_count(elf: ModuleElf, func_start: int, func_end: int,
     if memop is None or not memop.mem.index or not memop.mem.base:
         return None
     if not _jump_table_index_width_proven(
-        elf, func_start, guard_cmp_idx, cmp_insn, load_insn, memop, idx_reg
+        elf, func_start, func_end, guard_cmp_idx, cmp_insn, load_insn, memop, idx_reg
     ):
         return None
 
@@ -684,6 +808,56 @@ def _read_jump_table_bytes(elf: ModuleElf, rels, target_addr: int, size: int):
     read = getattr(elf, "read_module_data", None)
     if read is not None:
         return read(target_addr, size)
+    return None
+
+
+def _jump_table_load_width_signed(load_insn):
+    """Return (access_width_bytes, signed) for the actual load mnemonic."""
+    m = load_insn.mnemonic
+    if m == "ldrsw":
+        return 4, True
+    if m == "ldr":
+        dst = reg_name(load_insn, 0)
+        if dst and dst.startswith("w"):
+            return 4, False
+        if dst and dst.startswith("x"):
+            return 8, False
+        return None
+    mapping = {
+        "ldrb": (1, False),
+        "ldrh": (2, False),
+        "ldrsb": (1, True),
+        "ldrsh": (2, True),
+    }
+    return mapping.get(m)
+
+
+def _jump_table_mem_index_shift(load_insn, memop):
+    """Parse Capstone index extension and shift; return byte-offset shift or None."""
+    if memop is None or not memop.mem.index or not memop.mem.base:
+        return None
+    if int(memop.mem.disp) != 0:
+        return None
+    idx_name = load_insn.reg_name(memop.mem.index)
+    if not idx_name:
+        return None
+    ext = getattr(memop, "ext", ARM64_EXT_INVALID)
+    if ext == ARM64_EXT_INVALID:
+        if not idx_name.startswith("x"):
+            return None
+    elif ext == ARM64_EXT_UXTW:
+        if not idx_name.startswith("w"):
+            return None
+    else:
+        return None
+    shift = getattr(memop, "shift", None)
+    if shift is None:
+        return 0
+    st, sv = shift.type, shift.value
+    if sv == 0 and st in (0, 1):
+        return 0
+    if st == 1 and 0 <= sv <= 4:
+        return sv
     return None
 
 
@@ -780,17 +954,13 @@ def is_kcfi_local_jump_table(elf: ModuleElf, func_start: int, func_end: int, idx
     )
     if entry_count is None:
         return False
-    width_info = {
-        "ldrsw": (4, True),
-        "ldr": (4, False),
-        "ldrb": (1, False),
-        "ldrh": (2, False),
-        "ldrsb": (1, True),
-        "ldrsh": (2, True),
-    }.get(load_insn.mnemonic)
+    width_info = _jump_table_load_width_signed(load_insn)
     if width_info is None:
         return False
     width, signed = width_info
+    mem_shift_amount = _jump_table_mem_index_shift(load_insn, memop)
+    if mem_shift_amount is None:
+        return False
     if len(add_insn.operands) < 3:
         return False
     shift = add_insn.operands[2].shift
@@ -803,12 +973,18 @@ def is_kcfi_local_jump_table(elf: ModuleElf, func_start: int, func_end: int, idx
     scale = 1 << shift_amount
 
     target_addr, _sym_name, rels = pair
-    table = _read_jump_table_bytes(elf, rels, target_addr, entry_count * width)
-    if table is None or len(table) != entry_count * width:
+    # Actual load address for index i is table + (i << mem_shift_amount);
+    # do not assume adjacent table entries are spaced by the load width.
+    read_size = ((entry_count - 1) << mem_shift_amount) + width
+    table = _read_jump_table_bytes(elf, rels, target_addr, read_size)
+    if table is None or len(table) != read_size:
         return False
     insn_index = getattr(elf, "insn_index", None)
     for i in range(entry_count):
-        chunk = table[i * width:(i + 1) * width]
+        offset = i << mem_shift_amount
+        chunk = table[offset:offset + width]
+        if len(chunk) != width:
+            return False
         value = int.from_bytes(chunk, "little", signed=signed)
         target = adr_target + value * scale
         if not (func_start <= target < func_end):

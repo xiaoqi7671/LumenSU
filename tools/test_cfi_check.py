@@ -3,6 +3,7 @@
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import cfi_check as cc  # noqa: E402
@@ -866,6 +867,22 @@ class LocalJumpTableTests(unittest.TestCase):
         "09000090" + "29010091" + "8a000010" + "2b696838" +
         "4a090b8b" + "40011fd6" + "1f2003d5" * 4 + "c0035fd6"
     )
+    # sub w8 -> bl/blr -> cmp w8 + [x9,x8]: calls clobber caller-saved x8.
+    ZERO_EXT_BL_HEX = "08050051" + "01000094" + CMP_W_FULL_X_HEX
+    ZERO_EXT_BLR_HEX = "08050051" + "20013fd6" + CMP_W_FULL_X_HEX
+    # cbz skips sub w8 and merges directly at cmp with unknown x8 state.
+    BRANCH_BYPASS_ZERO_EXT_HEX = "400000b4" + ZERO_EXT_SWITCH_HEX
+    # Default path branches back to the dispatch br at 0x101c.
+    DEFAULT_REENTER_HEX = SWITCH_HEX[:-8] + "fbffff17"
+    # Default path hits an unknown indirect branch.
+    DEFAULT_UNKNOWN_BR_HEX = SWITCH_HEX[:-8] + "20011fd6"
+    # Entry branches to an address inside the function range but not decoded.
+    UNDECODED_INTERNAL_HEX = "10000014" + "1f2003d5" + SWITCH_HEX
+    # Load width / index shift variants.
+    LDR_W_HEX = SWITCH_HEX.replace("2b696838", "2b7968b8", 1)   # ldr w11,[x9,x8,lsl#2]
+    LDR_X_HEX = SWITCH_HEX.replace("2b696838", "2b7968f8", 1)   # ldr x11,[x9,x8,lsl#3]
+    LDRSW_HEX = SWITCH_HEX.replace("2b696838", "2b79a8b8", 1)   # ldrsw x11,[x9,x8,lsl#2]
+    LDR_W_SHIFT0_HEX = SWITCH_HEX.replace("2b696838", "2b6968b8", 1)  # ldr w11,[x9,x8]
 
     def _make_elf(self, table_bytes=b"\x00\x01\x02\x03", hex_bytes=None,
                   func_start=0x1000, func_end=0x1034,
@@ -963,6 +980,102 @@ class LocalJumpTableTests(unittest.TestCase):
             func_end=0x1034, reloc_addrs=(0x1008, 0x100C), br_addr=0x101C,
         )
         self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x0ff8, 0x1034, idx))
+
+    def _assert_no_jump_table_info(self, elf, func_start, func_end):
+        report = cc.Report("test", pathlib.Path("test.ko"))
+        if not hasattr(elf, "symbols_by_name"):
+            elf.symbols_by_name = {"__kcfi_typeid_test": []}
+        elf.function_for = lambda addr: (
+            (func_start, func_end, "test") if func_start <= addr < func_end else None
+        )
+        with mock.patch.object(cc, "validate_raw_leaf_specs", return_value=set()), \
+             mock.patch.object(cc, "extract_kcfi_hash_before", return_value=(None, "unprotected")):
+            cc.handle_kcfi(elf, {"cfi_enforced": True}, {}, report)
+        info_codes = [i.code for i in report.issues if i.level == "INFO"]
+        self.assertNotIn("kcfi_local_jump_table", info_codes)
+
+    def _assert_rejected_no_info(self, elf, func_start, func_end, idx):
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, func_start, func_end, idx))
+        self._assert_no_jump_table_info(elf, func_start, func_end)
+
+    def test_jump_table_zero_extend_not_cross_bl_rejected(self):
+        elf, idx = self._make_elf(hex_bytes=self.ZERO_EXT_BL_HEX, func_start=0x0FF8)
+        self._assert_rejected_no_info(elf, 0x0FF8, 0x1034, idx)
+
+    def test_jump_table_zero_extend_not_cross_blr_rejected(self):
+        elf, idx = self._make_elf(hex_bytes=self.ZERO_EXT_BLR_HEX, func_start=0x0FF8)
+        self._assert_rejected_no_info(elf, 0x0FF8, 0x1034, idx)
+
+    def test_jump_table_zero_extend_producer_must_dominate_cmp(self):
+        elf, idx = self._make_elf(
+            hex_bytes=self.BRANCH_BYPASS_ZERO_EXT_HEX, func_start=0x0FF8,
+        )
+        self._assert_rejected_no_info(elf, 0x0FF8, 0x1034, idx)
+
+    def test_jump_table_zero_extend_direct_producer_still_accepted(self):
+        elf, idx = self._make_elf(hex_bytes=self.ZERO_EXT_SWITCH_HEX, func_start=0x0FFC)
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x0FFC, 0x1034, idx))
+
+    def test_jump_table_uxtw_and_full_x_still_accepted(self):
+        elf, idx = self._make_elf(hex_bytes=self.CMP_W_UXTW_HEX)
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+        elf, idx = self._make_elf(hex_bytes=self.SWITCH_HEX)
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_default_path_reenter_branch_rejected(self):
+        elf, idx = self._make_elf(hex_bytes=self.DEFAULT_REENTER_HEX)
+        self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_default_path_unknown_indirect_rejected(self):
+        elf, idx = self._make_elf(hex_bytes=self.DEFAULT_UNKNOWN_BR_HEX)
+        self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_default_path_normal_exit_accepted(self):
+        elf, idx = self._make_elf(hex_bytes=self.SWITCH_HEX)
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_undecoded_internal_successor_rejected(self):
+        elf, idx = self._make_elf(
+            hex_bytes=self.UNDECODED_INTERNAL_HEX, func_start=0x0FF8,
+            func_end=0x1040,
+        )
+        self._assert_rejected_no_info(elf, 0x0FF8, 0x1040, idx)
+
+    def test_jump_table_ldr_w_width4_accepted(self):
+        # ldr w11,[x9,x8,lsl#2] with four 4-byte entries (offsets 0,4,8,12).
+        table = b"".join(v.to_bytes(4, "little") for v in (0, 1, 2, 3))
+        elf, idx = self._make_elf(table_bytes=table, hex_bytes=self.LDR_W_HEX)
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_ldr_x_width8_accepted(self):
+        # ldr x11,[x9,x8,lsl#3] with four 8-byte entries (offsets 0,8,16,24).
+        table = b"".join(v.to_bytes(8, "little") for v in (0, 1, 2, 3))
+        elf, idx = self._make_elf(table_bytes=table, hex_bytes=self.LDR_X_HEX)
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_ldr_x_not_read_as_width4(self):
+        # Actual 8-byte entry 1 is huge; a mistaken 4-byte reader would see
+        # four small words 0,0,0,1 and accept.
+        table = (
+            (0).to_bytes(8, "little")
+            + (0x0000000100000000).to_bytes(8, "little")
+            + (0).to_bytes(8, "little")
+            + (0).to_bytes(8, "little")
+        )
+        elf, idx = self._make_elf(table_bytes=table, hex_bytes=self.LDR_X_HEX)
+        self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_ldrsw_sign_extends_entry(self):
+        table = b"".join(v.to_bytes(4, "little", signed=True) for v in (0, -1, 0, 0))
+        elf, idx = self._make_elf(table_bytes=table, hex_bytes=self.LDRSW_HEX)
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_index_shift_mismatch_rejected(self):
+        # Index shift 0 with ldr w (width 4) reads overlapping bytes; the actual
+        # load positions differ from contiguous 4-byte slots and must be rejected.
+        table = b"".join(v.to_bytes(4, "little") for v in (0, 1, 2, 3))
+        elf, idx = self._make_elf(table_bytes=table, hex_bytes=self.LDR_W_SHIFT0_HEX)
+        self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
 
     def test_non_jump_table_br_not_recognized(self):
         insns = disasm("00011fd6", 0x1000)

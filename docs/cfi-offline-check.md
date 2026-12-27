@@ -127,9 +127,13 @@ KMI 还可能同时带有 `INCOMPLETE` 的未决调用点警告。这是符合�
    对比。已带有效 KCFI 前缀的动态加载目标记录 `kcfi_dynamic_target_protected` INFO，
    而不是误报未保护调用。Clang 局部 switch 跳转表（`adr`/`adrp+add`、索引加载、
    `add`、`br`）只有在能证明前置 `cmp #imm; b.hi` 支配最终 `br`、`b.hi` 跳到分发路径
-   之后的函数内 default 块、比较后索引寄存器未被覆盖，且所有有效表项都指向当前函数内部
-   指令时才记录 `kcfi_local_jump_table` INFO；否则保持 `INCOMPLETE`。若在证明支配关系时
-   遇到目标未知的其他间接分支，也按无法证明拒绝识别。只有
+   之后的函数内 default 块且 taken 路径不会经任何可解析控制流重新进入该 `br`、比较后索引
+   寄存器未被覆盖、`cmp` 与索引位宽/扩展语义一致（`cmp wN` + 完整 `xN` 必须证明所有到达
+   `cmp` 的路径上最近定义来自 32 位 `wN` 写入，函数调用仅在 callee-saved 寄存器上保留），
+   且按加载宽度（`ldr w` 4 / `ldr x` 8 / `ldrsw` 有符号 4 等）和实际索引移位步长读取并检查
+   全部表项都指向当前函数内部指令时才记录 `kcfi_local_jump_table` INFO；否则保持
+   `INCOMPLETE`。CFG 中落在函数范围内但未解码的后继地址、目标未知的其他间接分支都按无法
+   证明拒绝识别。只有
    最小 raw leaf 可以通过 `RAW_LEAF_SPECS` 的精确白名单豁免：绑定精确符号、预期参数
    寄存器/必要重定位、尺寸上限，并要求函数体内恰好一个间接分支、无直接 `bl`；
    open/show 必须证明分支使用未被覆盖的入口 `orig`，syscall 必须证明目标来自
