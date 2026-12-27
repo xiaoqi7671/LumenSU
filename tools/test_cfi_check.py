@@ -137,6 +137,31 @@ class TraceImmTests(unittest.TestCase):
         elf = fake_elf(insns)
         self.assertEqual(cc.trace_imm_before(elf, 0x1000, 2, "w17", bits=32), 0xABCDFFFE)
 
+    def test_movk_duplicate_lane_latest_wins_with_movz(self):
+        # mov w17,#0x1234; movk low #0x1111; movk low #0xaaaa;
+        # movk high #0x2222; movk high #0xbbbb
+        insns = disasm("9146825231228272515595725144a4727177b772", 0x1000)
+        elf = fake_elf(insns)
+        self.assertEqual(cc.trace_imm_before(elf, 0x1000, 5, "w17", bits=32), 0xBBBBAAAA)
+
+    def test_movk_only_duplicate_lane_latest_wins(self):
+        # movk low #0x1111; movk low #0xaaaa; movk high #0x2222; movk high #0xbbbb
+        insns = disasm("31228272515595725144a4727177b772", 0x1000)
+        elf = fake_elf(insns)
+        self.assertEqual(cc.trace_imm_before(elf, 0x1000, 4, "w17", bits=32), 0xBBBBAAAA)
+
+    def test_movz_partial_movk_override_preserves_other_lane(self):
+        # movz w17,#0xffff,lsl#16 (Capstone prints as mov alias); movk low #0x1234
+        insns = disasm("f1ffbf5291468272", 0x1000)
+        elf = fake_elf(insns)
+        self.assertEqual(cc.trace_imm_before(elf, 0x1000, 2, "w17", bits=32), 0xFFFF1234)
+
+    def test_movn_partial_movk_override_preserves_other_lane(self):
+        # movn w17,#0x1234,lsl#16 (Capstone prints as mov alias); movk low #0xabcd
+        insns = disasm("9146a212b1799572", 0x1000)
+        elf = fake_elf(insns)
+        self.assertEqual(cc.trace_imm_before(elf, 0x1000, 2, "w17", bits=32), 0xEDCBABCD)
+
     def test_kcfi_tail_br_supported(self):
         # Same strict sequence ending in br x8 instead of blr x8.
         insns = disasm("10c15fb891f28072b100a0721f02116b40000054004530d400011fd6", 0x1000)

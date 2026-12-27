@@ -904,7 +904,10 @@ def trace_imm_before(elf: ModuleElf, func_start: int, before_idx: int, reg: str,
             shift = LegacyCfiCheck._shift_from_op_str(insn.op_str)
             if shift >= bits or shift % 16:
                 return None
-            chunks[shift] = imm & 0xFFFF
+            # Scanning backwards, the first write seen for a lane is the
+            # latest write to that lane; never let an earlier MOVK overwrite it.
+            if shift not in chunks:
+                chunks[shift] = imm & 0xFFFF
             j -= 1
             steps += 1
             continue
