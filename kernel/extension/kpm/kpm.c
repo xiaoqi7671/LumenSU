@@ -27,8 +27,9 @@
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 #define KSU_KPM_KCFI 1
-/* Let KCFI instrument the handler call site instead of suppressing it. */
-#define KSU_KPM_NOCFI
+/* Let KCFI instrument the handler call site instead of suppressing it; keep
+ * the bridge out-of-line so every ioctl path shares one checked call site. */
+#define KSU_KPM_NOCFI noinline
 #else
 #define KSU_KPM_KCFI 0
 #define KSU_KPM_NOCFI __nocfi
