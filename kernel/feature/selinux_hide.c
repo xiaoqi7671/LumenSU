@@ -38,7 +38,6 @@
 #include "klog.h" // IWYU pragma: keep
 #include "policy/feature.h"
 #include "core/lifecycle.h"
-#include "hook/permanent_gate.h"
 
 extern struct selinux_policy *backup_sepolicy;
 
@@ -627,16 +626,7 @@ static struct kprobe sh_write_probes[] = {
     { .symbol_name = "selinux_setprocattr", .pre_handler = sh_procattr_pre },
     { .symbol_name = "selinux_inode_setxattr", .pre_handler = sh_xattr_pre },
 };
-static const kprobe_pre_handler_t sh_write_orig_pre[] = {
-    sh_write_buffer_pre, sh_write_buffer_pre, sh_write_buffer_pre,
-    sh_write_buffer_pre, sh_write_buffer_pre, sh_procattr_pre, sh_xattr_pre,
-};
 static bool sh_write_probe_ok[ARRAY_SIZE(sh_write_probes)];
-static struct ksu_permanent_gate *sh_write_gates[ARRAY_SIZE(sh_write_probes)];
-static struct ksu_permanent_gate *sh_access_entry_gate;
-static struct ksu_permanent_gate *sh_access_ret_gate;
-static struct ksu_permanent_gate *sh_status_entry_gate;
-static struct ksu_permanent_gate *sh_status_ret_gate;
 static bool sh_probes_installed;
 static bool sh_subsystem_registered;
 
@@ -656,67 +646,12 @@ static struct kretprobe sh_status_rp = {
     .maxactive = 32,
 };
 
-static int sh_close_probe_gates(void)
-{
-    size_t i;
-    int ret;
-
-    if (sh_status_ret_gate) {
-        ret = ksu_permanent_gate_close_and_drain(sh_status_ret_gate, 30000);
-        if (ret) {
-            pr_err("selinux_hide: status ret gate drain failed: %d\n", ret);
-            return ret;
-        }
-        sh_status_ret_gate = NULL;
-    }
-    if (sh_status_entry_gate) {
-        ret = ksu_permanent_gate_close_and_drain(sh_status_entry_gate, 30000);
-        if (ret) {
-            pr_err("selinux_hide: status entry gate drain failed: %d\n", ret);
-            return ret;
-        }
-        sh_status_entry_gate = NULL;
-    }
-    if (sh_access_ret_gate) {
-        ret = ksu_permanent_gate_close_and_drain(sh_access_ret_gate, 30000);
-        if (ret) {
-            pr_err("selinux_hide: access ret gate drain failed: %d\n", ret);
-            return ret;
-        }
-        sh_access_ret_gate = NULL;
-    }
-    if (sh_access_entry_gate) {
-        ret = ksu_permanent_gate_close_and_drain(sh_access_entry_gate, 30000);
-        if (ret) {
-            pr_err("selinux_hide: access entry gate drain failed: %d\n", ret);
-            return ret;
-        }
-        sh_access_entry_gate = NULL;
-    }
-    for (i = 0; i < ARRAY_SIZE(sh_write_probes); i++) {
-        if (sh_write_gates[i]) {
-            ret = ksu_permanent_gate_close_and_drain(sh_write_gates[i], 30000);
-            if (ret) {
-                pr_err("selinux_hide: write probe %zu gate drain failed: %d\n", i, ret);
-                return ret;
-            }
-            sh_write_gates[i] = NULL;
-        }
-    }
-    return 0;
-}
-
 static int sh_unregister_probes(void)
 {
     size_t i;
-    int ret;
 
     if (!sh_probes_installed)
         return 0;
-
-    ret = sh_close_probe_gates();
-    if (ret)
-        return ret;
 
     if (sh_status_rp_registered) {
         unregister_kretprobe(&sh_status_rp);
@@ -749,13 +684,6 @@ static int sh_register_probes(void)
 
     memset(sh_write_probe_ok, 0, sizeof(sh_write_probe_ok));
     for (i = 0; i < ARRAY_SIZE(sh_write_probes); i++) {
-        ret = ksu_permanent_gate_wrap_callback((void *)sh_write_orig_pre[i], NULL,
-                                               &sh_write_gates[i]);
-        if (ret) {
-            pr_err("selinux_hide: create gate %zu failed: %d\n", i, ret);
-            goto fail;
-        }
-        sh_write_probes[i].pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(sh_write_gates[i]);
         ret = register_kprobe(&sh_write_probes[i]);
         if (ret) {
             pr_err("selinux_hide: register %s failed: %d\n", sh_write_probes[i].symbol_name, ret);
@@ -764,16 +692,6 @@ static int sh_register_probes(void)
         sh_write_probe_ok[i] = true;
     }
 
-    ret = ksu_permanent_gate_wrap_callback((void *)sh_access_entry, NULL,
-                                           &sh_access_entry_gate);
-    if (ret)
-        goto fail;
-    ret = ksu_permanent_gate_wrap_callback((void *)sh_access_ret, NULL,
-                                           &sh_access_ret_gate);
-    if (ret)
-        goto fail;
-    sh_access_rp.entry_handler = (kretprobe_handler_t)ksu_permanent_gate_code(sh_access_entry_gate);
-    sh_access_rp.handler = (kretprobe_handler_t)ksu_permanent_gate_code(sh_access_ret_gate);
     ret = register_kretprobe(&sh_access_rp);
     if (ret) {
         pr_err("selinux_hide: register sel_write_access kretprobe failed: %d\n", ret);
@@ -781,16 +699,6 @@ static int sh_register_probes(void)
     }
     sh_access_rp_registered = true;
 
-    ret = ksu_permanent_gate_wrap_callback((void *)sh_status_entry, NULL,
-                                           &sh_status_entry_gate);
-    if (ret)
-        goto fail;
-    ret = ksu_permanent_gate_wrap_callback((void *)sh_status_ret, NULL,
-                                           &sh_status_ret_gate);
-    if (ret)
-        goto fail;
-    sh_status_rp.entry_handler = (kretprobe_handler_t)ksu_permanent_gate_code(sh_status_entry_gate);
-    sh_status_rp.handler = (kretprobe_handler_t)ksu_permanent_gate_code(sh_status_ret_gate);
     ret = register_kretprobe(&sh_status_rp);
     if (ret) {
         pr_err("selinux_hide: register sel_open_handle_status kretprobe failed: %d\n", ret);

@@ -32,7 +32,6 @@ struct ksu_install_fd_tw {
     int __user *outp;
 };
 
-static struct ksu_permanent_gate *ksu_supercall_reboot_gate;
 static struct ksu_permanent_gate *ksu_supercall_tw_gate;
 static bool ksu_supercall_accepting = true;
 static bool ksu_supercall_quiescing;
@@ -190,14 +189,8 @@ static int ksu_supercall_quiesce(void)
     WRITE_ONCE(ksu_supercall_quiescing, true);
     smp_mb();
 
-    if (ksu_supercall_reboot_gate) {
-        ret = ksu_permanent_gate_close_and_drain(ksu_supercall_reboot_gate, 30000);
-        if (ret) {
-            pr_err("supercall: reboot kprobe gate drain failed: %d\n", ret);
-            return ret;
-        }
-    }
     if (ksu_supercall_reboot_registered) {
+        /* unregister_kprobe() synchronizes with any in-flight handler. */
         unregister_kprobe(&reboot_kp);
         ksu_supercall_reboot_registered = false;
     }
@@ -242,19 +235,12 @@ void __init ksu_supercalls_init(void)
     if (rc)
         pr_err("supercall: failed to create install_fd task_work gate: %d\n", rc);
 
-    rc = ksu_permanent_gate_wrap_callback((void *)reboot_handler_pre, NULL,
-                                          &ksu_supercall_reboot_gate);
+    rc = register_kprobe(&reboot_kp);
     if (rc) {
-        pr_err("supercall: failed to create reboot kprobe gate: %d\n", rc);
+        pr_err("reboot kprobe failed: %d\n", rc);
     } else {
-        reboot_kp.pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(ksu_supercall_reboot_gate);
-        rc = register_kprobe(&reboot_kp);
-        if (rc) {
-            pr_err("reboot kprobe failed: %d\n", rc);
-        } else {
-            ksu_supercall_reboot_registered = true;
-            pr_info("reboot kprobe registered successfully\n");
-        }
+        ksu_supercall_reboot_registered = true;
+        pr_info("reboot kprobe registered successfully\n");
     }
 
 }

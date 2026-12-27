@@ -7,7 +7,6 @@
 
 #include "policy/feature.h"
 #include "core/lifecycle.h"
-#include "hook/permanent_gate.h"
 #include "feature/avc_spoof.h"
 #include "klog.h"
 #include "runtime/ksud_boot.h"
@@ -31,7 +30,6 @@ static bool boot_completed;
 #include "arch.h"
 
 static struct kprobe *slow_avc_audit_kp;
-static struct ksu_permanent_gate *slow_avc_audit_gate;
 static bool ksu_avc_subsystem_registered;
 
 static int slow_avc_audit_pre_handler(struct kprobe *p, struct pt_regs *regs)
@@ -65,28 +63,19 @@ static int slow_avc_audit_pre_handler(struct kprobe *p, struct pt_regs *regs)
 static struct kprobe *init_avc_kprobe(const char *name, kprobe_pre_handler_t handler)
 {
     struct kprobe *kp = kzalloc(sizeof(*kp), GFP_KERNEL);
-    struct ksu_permanent_gate *gate = NULL;
     int ret;
 
     if (!kp)
         return NULL;
 
-    ret = ksu_permanent_gate_wrap_callback((void *)handler, NULL, &gate);
-    if (ret) {
-        pr_err("avc_spoof: failed to create kprobe gate for %s: %d\n", name, ret);
-        kfree(kp);
-        return NULL;
-    }
-
     kp->symbol_name = name;
-    kp->pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(gate);
+    kp->pre_handler = handler;
     ret = register_kprobe(kp);
     pr_info("avc_spoof: register_%s kprobe: %d\n", name, ret);
     if (ret) {
         kfree(kp);
         return NULL;
     }
-    slow_avc_audit_gate = gate;
     return kp;
 }
 
@@ -97,14 +86,7 @@ static int destroy_avc_kprobe(struct kprobe **kp_ptr)
     if (!kp)
         return 0;
 
-    if (slow_avc_audit_gate) {
-        int ret = ksu_permanent_gate_close_and_drain(slow_avc_audit_gate, 30000);
-        if (ret) {
-            pr_err("avc_spoof: kprobe gate drain failed: %d\n", ret);
-            return ret;
-        }
-        slow_avc_audit_gate = NULL;
-    }
+    /* unregister_kprobe() synchronizes with handlers already in flight. */
     unregister_kprobe(kp);
     kfree(kp);
     *kp_ptr = NULL;

@@ -199,7 +199,6 @@ static ssize_t (*orig_read_iter)(struct kiocb *, struct iov_iter *);
 static struct file_operations *fops_proxy;
 static struct ksu_permanent_gate *read_proxy_gate;
 static struct ksu_permanent_gate *read_iter_proxy_gate;
-static struct ksu_permanent_gate *input_event_gate;
 static bool input_event_registered;
 static bool stop_input_hook_work_inited;
 static bool ksud_subsystem_registered;
@@ -757,22 +756,13 @@ static int ksu_ksud_quiesce(void)
     if (!READ_ONCE(ksud_subsystem_init_done))
         return 0;
 
-    /* 1. Close the input_event Gate and drain every admitted callback. */
-    if (input_event_gate) {
-        ret = ksu_permanent_gate_close_and_drain(input_event_gate, 30000);
-        if (ret) {
-            pr_err("ksud: input_event gate drain failed: %d\n", ret);
-            return ret;
-        }
-    }
-
-    /* 2. No new work can be queued (gate closed, ksud_quiescing set).  Wait
-     *    for any work queued before the gate close; the worker may itself
-     *    unregister the kprobe. */
+    /* 1. No new work can be queued once ksud_quiescing is set.  Wait for any
+     *    work queued earlier; the worker may itself unregister the kprobe. */
     if (READ_ONCE(stop_input_hook_work_inited))
         cancel_work_sync(&stop_input_hook_work);
 
-    /* 3. Re-check under the same lock as the worker and unregister if needed. */
+    /* 2. Re-check under the same lock as the worker and unregister if needed.
+     *    unregister_kprobe() synchronizes with any in-flight handler. */
     mutex_lock(&ksud_input_lock);
     if (input_event_registered) {
         unregister_kprobe(&input_event_kp);
@@ -848,18 +838,11 @@ void __init ksu_ksud_init()
     if (ret)
         pr_err("ksud: hook __NR_fstat failed: %d\n", ret);
 
-    ret = ksu_permanent_gate_wrap_callback((void *)input_handle_event_handler_pre, NULL,
-                                           &input_event_gate);
-    if (ret) {
-        pr_err("ksud: create input_event gate failed: %d\n", ret);
-    } else {
-        input_event_kp.pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(input_event_gate);
-        ret = register_kprobe(&input_event_kp);
-        pr_info("ksud: input_event_kp: %d\n", ret);
-        mutex_lock(&ksud_input_lock);
-        input_event_registered = (ret == 0);
-        mutex_unlock(&ksud_input_lock);
-    }
+    ret = register_kprobe(&input_event_kp);
+    pr_info("ksud: input_event_kp: %d\n", ret);
+    mutex_lock(&ksud_input_lock);
+    input_event_registered = (ret == 0);
+    mutex_unlock(&ksud_input_lock);
 
     INIT_WORK(&stop_input_hook_work, do_stop_input_hook);
     WRITE_ONCE(stop_input_hook_work_inited, true);
