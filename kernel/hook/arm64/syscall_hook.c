@@ -128,7 +128,6 @@ static int ksu_restore_syscall_entry_locked(struct syscall_hook_entry *entry)
 int ksu_syscall_table_unhook(int nr)
 {
     struct syscall_hook_entry *entry;
-    int ret = 0;
 
     mutex_lock(&hooked_entries_lock);
     entry = ksu_find_entry_locked(nr);
