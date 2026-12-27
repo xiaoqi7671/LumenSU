@@ -126,8 +126,10 @@ KMI 还可能同时带有 `INCOMPLETE` 的未决调用点警告。这是符合�
    `find_kernel_symbol_exact` 等解析出的内核符号用 `System.map` + `vmlinux` 类型哈希
    对比。已带有效 KCFI 前缀的动态加载目标记录 `kcfi_dynamic_target_protected` INFO，
    而不是误报未保护调用。Clang 局部 switch 跳转表（`adr`/`adrp+add`、索引加载、
-   `add`、`br`）只有在能从前置 `cmp #imm; b.hi` 证明有效索引范围、且所有有效表项都指向
-   当前函数内部指令时才记录 `kcfi_local_jump_table` INFO；否则保持 `INCOMPLETE`。只有
+   `add`、`br`）只有在能证明前置 `cmp #imm; b.hi` 支配最终 `br`、`b.hi` 跳到分发路径
+   之后的函数内 default 块、比较后索引寄存器未被覆盖，且所有有效表项都指向当前函数内部
+   指令时才记录 `kcfi_local_jump_table` INFO；否则保持 `INCOMPLETE`。若在证明支配关系时
+   遇到目标未知的其他间接分支，也按无法证明拒绝识别。只有
    最小 raw leaf 可以通过 `RAW_LEAF_SPECS` 的精确白名单豁免：绑定精确符号、预期参数
    寄存器/必要重定位、尺寸上限，并要求函数体内恰好一个间接分支、无直接 `bl`；
    open/show 必须证明分支使用未被覆盖的入口 `orig`，syscall 必须证明目标来自

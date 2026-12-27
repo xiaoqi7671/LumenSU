@@ -443,28 +443,155 @@ def verify_legacy_slowpath_site(elf: ModuleElf, func_start: int, func_end: int, 
     return False, "indirect_branch_window_exceeded", typeid, None, target_reg
 
 
-def _jump_table_entry_count(elf: ModuleElf, func_start: int, adr_idx: int, idx_reg: str | None):
-    """Find the unsigned upper-bound guard before a switch jump table.
+def _direct_branch_target(insn) -> int | None:
+    """Return the absolute target of a direct ARM64 branch, if any."""
+    m = insn.mnemonic
+    if m == "b" or m == "bl" or m.startswith("b."):
+        op_idx = 0
+    elif m in ("cbz", "cbnz"):
+        op_idx = 1
+    elif m in ("tbz", "tbnz"):
+        op_idx = 2
+    else:
+        return None
+    if len(insn.operands) <= op_idx or insn.operands[op_idx].type != ARM64_OP_IMM:
+        return None
+    return imm_value(insn, op_idx)
 
-    Clang emits `cmp wIdx, #imm; b.hi default` so valid indices are 0..imm.
+
+def _guard_dominates_branch(elf: ModuleElf, func_start: int, func_end: int,
+                            guard_cmp_addr: int, branch_idx: int) -> bool:
+    """Prove every path from function entry to `br` executes the guard cmp.
+
+    Only direct control flow inside the current function is modeled. Encountering
+    another indirect branch before proving the target means dominance cannot be
+    established, so the answer is conservatively False.
+    """
+    insns = elf.insns
+    branch_addr = insns[branch_idx].address
+    addr_to_insn = {
+        insn.address: insn for insn in insns
+        if func_start <= insn.address < func_end
+    }
+    if func_start not in addr_to_insn or branch_addr not in addr_to_insn:
+        return False
+
+    queue = [func_start]
+    visited = set()
+    while queue:
+        addr = queue.pop()
+        if addr == guard_cmp_addr:
+            continue
+        if addr in visited:
+            continue
+        visited.add(addr)
+        if addr == branch_addr:
+            return False
+        insn = addr_to_insn[addr]
+        m = insn.mnemonic
+        if m in ("ret", "brk", "hlt", "eret"):
+            continue
+        if m == "br":
+            # A different indirect branch could jump anywhere inside the function.
+            return False
+
+        successors = []
+        fallthrough = addr + 4
+
+        def add_successor(target):
+            # Paths that execute the guard cmp are dominated by it and need not
+            # be searched. Reaching the target br without crossing this address
+            # means the guard does not dominate it.
+            if target in addr_to_insn and target != guard_cmp_addr:
+                successors.append(target)
+
+        if m == "b":
+            target = _direct_branch_target(insn)
+            if target is None:
+                return False
+            add_successor(target)
+        elif m == "bl":
+            add_successor(fallthrough)
+        elif m.startswith("b.") or m in ("cbz", "cbnz", "tbz", "tbnz"):
+            target = _direct_branch_target(insn)
+            if target is None:
+                return False
+            add_successor(target)
+            add_successor(fallthrough)
+        else:
+            # Regular ALU/load/store instructions and calls that return fall through.
+            add_successor(fallthrough)
+        queue.extend(successors)
+    return True
+
+
+def _jump_table_entry_count(elf: ModuleElf, func_start: int, func_end: int,
+                            adr_idx: int, load_idx: int, branch_idx: int,
+                            idx_reg: str | None):
+    """Prove the unsigned upper-bound guard for a switch jump table.
+
+    Clang emits `cmp wIdx, #imm; b.hi default`, where `b.hi` exits the dispatch
+    path to a default block after the final `br`. The guard must dominate that
+    `br`, and the index register used by the guard must not be overwritten
+    before the indexed table load.
     """
     if not idx_reg:
         return None
     insns = elf.insns
+    if not (0 <= adr_idx < load_idx < branch_idx < len(insns)):
+        return None
+    branch_addr = insns[branch_idx].address
+    guard_hi_idx = None
+    guard_cmp_idx = None
+    guard_cmp_addr = None
     j = adr_idx - 1
     steps = 0
     while j >= 0 and steps < 16 and insns[j].address >= func_start:
         insn = insns[j]
         if insn.mnemonic == "b.hi" and j - 1 >= 0 and insns[j - 1].address >= func_start:
             cmp_insn = insns[j - 1]
-            if cmp_insn.mnemonic == "cmp" and len(cmp_insn.operands) >= 2:
-                if reg_base(reg_name(cmp_insn, 0)) == idx_reg:
-                    imm = imm_value(cmp_insn, 1)
-                    if imm is not None and 0 <= imm < 256:
-                        return imm + 1
+            if (cmp_insn.address + 4 == insn.address and cmp_insn.mnemonic == "cmp"
+                    and len(cmp_insn.operands) >= 2
+                    and reg_base(reg_name(cmp_insn, 0)) == idx_reg):
+                guard_cmp_idx = j - 1
+                guard_hi_idx = j
+                guard_cmp_addr = cmp_insn.address
+                break
+        if insn.mnemonic in ("b", "br", "bl", "blr", "ret", "cbz", "cbnz", "tbz", "tbnz") or insn.mnemonic.startswith("b."):
+            return None
         j -= 1
         steps += 1
-    return None
+    if guard_hi_idx is None or guard_cmp_addr is None:
+        return None
+
+    cmp_insn = insns[guard_cmp_idx]
+    imm = imm_value(cmp_insn, 1)
+    if imm is None or not (0 <= imm < 256):
+        return None
+
+    guard_target = _direct_branch_target(insns[guard_hi_idx])
+    func_addrs = {
+        insn.address for insn in insns
+        if func_start <= insn.address < func_end
+    }
+    if guard_target is None or guard_target not in func_addrs or guard_target <= branch_addr:
+        return None
+
+    # The dispatch sequence must be straight-line from the guard to the final
+    # indirect branch; any intervening control transfer invalidates the proof.
+    for k in range(guard_hi_idx + 1, branch_idx):
+        m = insns[k].mnemonic
+        if m in ("b", "br", "bl", "blr", "ret", "cbz", "cbnz", "tbz", "tbnz") or m.startswith("b."):
+            return None
+
+    # The compared index register must still hold the loaded index at the load.
+    for k in range(guard_cmp_idx + 1, load_idx):
+        if idx_reg in written_gp_regs(insns[k]):
+            return None
+
+    if not _guard_dominates_branch(elf, func_start, func_end, guard_cmp_addr, branch_idx):
+        return None
+    return imm + 1
 
 
 def _read_jump_table_bytes(elf: ModuleElf, rels, target_addr: int, size: int):
@@ -577,7 +704,9 @@ def is_kcfi_local_jump_table(elf: ModuleElf, func_start: int, func_end: int, idx
     # Prove the valid index range from the immediately dominating guard, then
     # verify every valid table entry targets an instruction inside this function.
     idx_reg = reg_base(load_insn.reg_name(memop.mem.index))
-    entry_count = _jump_table_entry_count(elf, func_start, adr_idx, idx_reg)
+    entry_count = _jump_table_entry_count(
+        elf, func_start, func_end, adr_idx, load_idx, idx, idx_reg
+    )
     if entry_count is None:
         return False
     width_info = {

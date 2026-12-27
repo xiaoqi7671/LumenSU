@@ -829,13 +829,24 @@ class LegacySpillSlotTests(unittest.TestCase):
 
 
 class LocalJumpTableTests(unittest.TestCase):
-    # cmp w8,#3; b.hi; adrp x9(table reloc); add x9; adr x10,0x1020;
-    # ldrb w11,[x9,x8]; add x10,x10,x11,lsl#2; br x10; 4 nops; ret
+    # cmp w8,#3; b.hi 0x1030 (default ret); adrp x9(table reloc); add x9;
+    # adr x10,0x1020; ldrb w11,[x9,x8]; add x10,x10,x11,lsl#2; br x10;
+    # 4 nops; ret
     SWITCH_HEX = (
-        "1f0d0071" + "e8010054" + "09000090" + "29010091" +
+        "1f0d0071" + "68010054" + "09000090" + "29010091" +
         "8a000010" + "2b696838" + "4a090b8b" + "40011fd6" +
         "1f2003d5" * 4 + "c0035fd6"
     )
+    # Same dispatch, but index x8 is overwritten after cmp and before the load.
+    INDEX_OVERWRITE_HEX = (
+        "1f0d0071" + "68010054" + "e803092a" + "09000090" + "29010091" +
+        "8a000010" + "2b696838" + "4a090b8b" + "40011fd6" +
+        "1f2003d5" * 4 + "c0035fd6"
+    )
+    # Function entry branches directly to the dispatch br, bypassing the guard.
+    BYPASS_GUARD_HEX = "09000014" + "1f2003d5" + SWITCH_HEX
+    # Unknown indirect branch before the guard prevents proving dominance.
+    UNKNOWN_INDIRECT_HEX = "20011fd6" + "1f2003d5" + SWITCH_HEX
     # Without cmp/b.hi bound guard.
     NO_GUARD_HEX = (
         "09000090" + "29010091" + "8a000010" + "2b696838" +
@@ -880,6 +891,35 @@ class LocalJumpTableTests(unittest.TestCase):
         # Third entry points to 0x1020 + 0x20*4 = 0x10a0, outside current function.
         elf, idx = self._make_elf(b"\x00\x01\x20\x03")
         self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_guard_target_must_bypass_dispatch(self):
+        # b.hi at 0x1004 targets 0x1018 inside the dispatch path, not default.
+        hex_bytes = self.SWITCH_HEX.replace("68010054", "a8000054", 1)
+        elf, idx = self._make_elf(hex_bytes=hex_bytes)
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_guard_must_dominate_branch(self):
+        # Entry b jumps directly to the final br, bypassing cmp/b.hi.
+        elf, idx = self._make_elf(
+            hex_bytes=self.BYPASS_GUARD_HEX, func_start=0x0ff8,
+            func_end=0x1034, reloc_addrs=(0x1008, 0x100C), br_addr=0x101C,
+        )
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x0ff8, 0x1034, idx))
+
+    def test_jump_table_index_overwritten_after_cmp_rejected(self):
+        elf, idx = self._make_elf(
+            hex_bytes=self.INDEX_OVERWRITE_HEX, func_end=0x1038,
+            reloc_addrs=(0x100C, 0x1010), br_addr=0x1020,
+        )
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1038, idx))
+
+    def test_jump_table_unknown_indirect_predecessor_rejected(self):
+        # An earlier br has unknown targets, so dominance cannot be proven.
+        elf, idx = self._make_elf(
+            hex_bytes=self.UNKNOWN_INDIRECT_HEX, func_start=0x0ff8,
+            func_end=0x1034, reloc_addrs=(0x1008, 0x100C), br_addr=0x101C,
+        )
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x0ff8, 0x1034, idx))
 
     def test_non_jump_table_br_not_recognized(self):
         insns = disasm("00011fd6", 0x1000)
