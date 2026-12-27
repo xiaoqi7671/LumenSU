@@ -8,6 +8,7 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/kernel.h>
+#include <linux/version.h>
 #ifdef CONFIG_ARM64
 #include <asm/ptrace.h>
 #endif
@@ -24,10 +25,27 @@
 /* Keep in sync with kpm-lkm/kpm_cfg.h and kernel/patch/include/kpm_cfg.h. */
 #define KPM_CONFIG_MAX (64 * 1024)
 
-long __nocfi sukisu_kpm_bridge(unsigned long op, unsigned long a1, unsigned long a2,
-                              unsigned long a3, unsigned long a4)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
+#define KSU_KPM_KCFI 1
+/* Let KCFI instrument the handler call site instead of suppressing it. */
+#define KSU_KPM_NOCFI
+#else
+#define KSU_KPM_KCFI 0
+#define KSU_KPM_NOCFI __nocfi
+#endif
+
+long KSU_KPM_NOCFI sukisu_kpm_bridge(unsigned long op, unsigned long a1, unsigned long a2,
+                                    unsigned long a3, unsigned long a4)
 {
 #ifdef CONFIG_ARM64
+#if KSU_KPM_KCFI
+    /*
+     * KCFI checks every indirect call against the target's exact type hash.
+     * KCFI kernels have no .cfi/.cfi_jt wrapper variants, and
+     * __arm64_sys_truncate takes only the pt_regs frame in x0.
+     */
+    typedef long (*handler_t)(const struct pt_regs *);
+#else
     /*
      * Both transports take the frame in x0.  The second argument is the
      * truncate length on < 4.17 and is ignored by the __arm64_sys_truncate
@@ -35,23 +53,28 @@ long __nocfi sukisu_kpm_bridge(unsigned long op, unsigned long a1, unsigned long
      * widened prototype is not type-checked.
      */
     typedef long (*handler_t)(const struct pt_regs *, long);
+#endif
     static handler_t handler;
     struct pt_regs regs = { 0 };
     handler_t fn = READ_ONCE(handler);
 
     if (!fn) {
         fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate");
+#if !KSU_KPM_KCFI
         if (!fn) fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate.cfi_jt");
         if (!fn) fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate.cfi");
+#endif
         /*
          * Linux < 4.17 has no syscall wrapper: sys_truncate(path, length) is
          * the real body.  kpm-lkm hooks its entry and, instead of a user path,
          * accepts a kernel pointer to the same synthetic frame; ordinary
          * truncate() calls carry a user address and pass through untouched.
          */
+#if !KSU_KPM_KCFI
         if (!fn) fn = (handler_t)find_kernel_symbol_exact("sys_truncate");
         if (!fn) fn = (handler_t)find_kernel_symbol_exact("sys_truncate.cfi_jt");
         if (!fn) fn = (handler_t)find_kernel_symbol_exact("sys_truncate.cfi");
+#endif
         if (!fn) return -EOPNOTSUPP;
         WRITE_ONCE(handler, fn);
     }
@@ -63,13 +86,21 @@ long __nocfi sukisu_kpm_bridge(unsigned long op, unsigned long a1, unsigned long
     regs.regs[1] = SUKISU_KPM_PROBE;
     /* Without KP this is a real truncate handler: the magic is a non-userspace
      * address and yields an error, not a function pointer. */
+#if KSU_KPM_KCFI
+    if (fn(&regs) != SUKISU_KPM_ABI_VERSION) return -EOPNOTSUPP;
+#else
     if (fn(&regs, 0) != SUKISU_KPM_ABI_VERSION) return -EOPNOTSUPP;
+#endif
     regs.regs[1] = op;
     regs.regs[2] = a1;
     regs.regs[3] = a2;
     regs.regs[4] = a3;
     regs.regs[5] = a4;
+#if KSU_KPM_KCFI
+    return fn(&regs);
+#else
     return fn(&regs, 0);
+#endif
 #else
     return -EOPNOTSUPP;
 #endif
