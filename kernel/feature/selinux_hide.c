@@ -772,10 +772,17 @@ static int selinux_hide_feature_set(u64 value)
         return -EINVAL;
 
     mutex_lock(&sh_mutex);
-    if (value)
+    if (value) {
         ret = sh_enable_locked();
-    else
-        ret = sh_disable_locked();
+    } else if (sh_enabled || sh_probes_installed) {
+        /*
+         * Restart-effective feature: once hooks are live in this boot they
+         * stay live until reboot.  Changing the persisted config is handled by
+         * ksud; this kernel entry point refuses to undo live hooks.
+         */
+        pr_info("selinux_hide: disable requested while active; keeping hooks until reboot\n");
+        ret = -EAGAIN;
+    }
     mutex_unlock(&sh_mutex);
 
     pr_info("selinux_hide: set to %llu, ret=%d\n", value, ret);
@@ -813,9 +820,9 @@ void ksu_selinux_hide_handle_post_fs_data(void)
 }
 
 /*
- * Method B diffs against the backup inside the kernel, and the manager may
- * toggle the feature after boot, so the stock policy backup must stay alive
- * for the lifetime of the module.
+ * Method B diffs against the backup inside the kernel.  selinux_hide is
+ * restart-effective, but the backup must stay alive while the live hooks are
+ * active for the lifetime of the module.
  */
 void ksu_selinux_hide_drop_backup_if_unused(void)
 {
