@@ -19,7 +19,8 @@ Checks:
     legacy CFI and KCFI kernel call sites validate the callback address
     before entering it; the gate page has no valid CFI target metadata
 
-Exit status: 0 if all checks pass, 1 if any FAIL, 2 for invalid arguments/data.
+Exit status: 0 = complete PASS, 1 = FAIL, 3 = INCOMPLETE (warnings/unresolved),
+2 = ERROR (invalid arguments/data/tools).  CI must require exit 0 and JSON status PASS.
 """
 
 from __future__ import annotations
@@ -1034,6 +1035,19 @@ def handle_legacy(elf: ModuleElf, meta: dict, symbols: dict, report: Report, emu
         elif p.kind == "static_addr":
             taddr = p.static_addr or 0
             name = p.note or elf.symbol_at(taddr) or hex(taddr)
+            in_module_text = elf.text_addr <= taddr < elf.text_addr + elf.text_size
+            in_kernel_symbols = any(
+                addr == taddr for entries in symbols.values() for addr, _kind, _prefix in entries
+            )
+            if not in_module_text and not in_kernel_symbols:
+                report.fail(
+                    "legacy_static_target_outside_text",
+                    f"{func_name} @0x{call_addr:x} 的静态 CFI 目标 {name} (0x{taddr:x}) "
+                    "不在模块 .text，也不在 KMI System.map 的符号地址中；严格 CFI 下不可接受",
+                    function=func_name, call_address=f"0x{call_addr:x}", target=name,
+                    target_address=f"0x{taddr:x}",
+                )
+                continue
             if emulator is None or typeid is None:
                 report.incomplete(
                     "legacy_static_check_unresolved",
@@ -1344,10 +1358,32 @@ def detect_permanent_gates(elf: ModuleElf, meta: dict, report: Report):
                  "ksu_permanent_gate_wrap_callback", "ksu_permanent_gate_wrap_callback_raw",
                  "ksu_permanent_gate_validate_orig")
     )
-    if not gate_syms:
+    runtime_syms = sorted(
+        n for n in elf.symbols_by_name
+        if n in ("module_alloc", "set_memory_x", "set_memory_ro", "set_memory_rw",
+                 "ksu_gate_resolve_allocators", "ksu_gate_alloc_code",
+                 "ksu_gate_make_code_rx", "ksu_gate_make_page_ro", "ksu_gate_make_page_rw")
+    )
+    runtime_literals = set()
+    for sec in getattr(elf, "sections", []):
+        if sec.name.startswith(".rela") or sec["sh_type"] == "SHT_NOBITS":
+            continue
+        try:
+            data = sec.data()
+        except Exception:
+            continue
+        for lit in (b"module_alloc\0", b"set_memory_x\0", b"set_memory_ro\0",
+                    b"set_memory_rw\0", b"gate_template_\0"):
+            if lit in data:
+                runtime_literals.add(lit[:-1].decode())
+    runtime_suspicious = runtime_syms or sorted(runtime_literals)
+    if not gate_syms and not runtime_suspicious:
         return
     if not meta.get("cfi_enforced", True):
-        report.warn("permanent_gate_not_enforced", f"检测到永久 Gate 符号 {gate_syms[:4]}，但该 KMI 未强制 CFI")
+        report.warn(
+            "permanent_gate_not_enforced",
+            f"检测到永久 Gate/运行时改页逻辑（{', '.join((gate_syms or runtime_suspicious)[:4])}），但该 KMI 未强制 CFI",
+        )
         return
     mode = meta.get("cfi_mode")
     if mode == "legacy":
@@ -1362,11 +1398,19 @@ def detect_permanent_gates(elf: ModuleElf, meta: dict, report: Report):
             "KCFI 调用点在 target-4 读取 4 字节类型哈希；module_alloc() 裸 Gate 页没有编译器生成的 KCFI 类型哈希前缀，"
             "内核 CFI 间接调用点进入 Gate 时会触发 brk #0x8228 (CFI failure)。"
         )
-    report.fail(
-        "permanent_gate_cfi_incompatible",
-        f"模块包含永久 Gate 实现（{', '.join(gate_syms[:6])}{' 等' if len(gate_syms) > 6 else ''}）。{why}",
-        symbols=gate_syms[:20], cfi_mode=mode,
-    )
+    if gate_syms:
+        report.fail(
+            "permanent_gate_cfi_incompatible",
+            f"模块包含永久 Gate 实现（{', '.join(gate_syms[:6])}{' 等' if len(gate_syms) > 6 else ''}）。{why}",
+            symbols=gate_syms[:20], cfi_mode=mode,
+        )
+    if runtime_suspicious:
+        report.fail(
+            "permanent_gate_runtime_code",
+            f"模块导入或引用了运行期分配/修改可执行页的接口/字符串（{', '.join(runtime_suspicious[:8])}）；"
+            "即使 Gate 改名，生成的裸可执行页仍无合法 CFI 元数据，严格 CFI 下不可接受。",
+            symbols=runtime_syms[:20], literals=runtime_suspicious[:20], cfi_mode=mode,
+        )
 
 
 def main() -> int:
@@ -1401,9 +1445,8 @@ def main() -> int:
     try:
         elf = ModuleElf(args.ko)
     except Exception as e:
-        report.fail("elf_parse", f"无法解析模块 ELF: {e}")
-        report.print()
-        return 1
+        print(f"[cfi-check] ERROR: 无法解析模块 ELF: {e}", file=sys.stderr)
+        return 2
 
     try:
         if meta.get("cfi_mode") == "none":
@@ -1423,7 +1466,8 @@ def main() -> int:
             elif meta.get("cfi_mode") == "kcfi":
                 handle_kcfi(elf, meta, symbols, report)
             else:
-                report.fail("unknown_cfi_mode", f"未知 CFI 模式: {meta.get('cfi_mode')}")
+                print(f"[cfi-check] ERROR: 未知 CFI 模式: {meta.get('cfi_mode')}", file=sys.stderr)
+                return 2
     finally:
         elf.close()
 
@@ -1443,7 +1487,11 @@ def main() -> int:
                 for i in report.issues if i.level != "INFO"
             ],
         }
-        args.json.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+        try:
+            args.json.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
+        except Exception as e:
+            print(f"[cfi-check] ERROR: 无法写入 JSON 结果: {e}", file=sys.stderr)
+            return 2
     # Exit codes: 0 = complete PASS, 1 = FAIL, 3 = INCOMPLETE, 2 = ERROR
     if status == "PASS":
         return 0

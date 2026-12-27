@@ -191,5 +191,278 @@ class RelocPairTests(unittest.TestCase):
         self.assertIsNone(elf.reloc_address_pair("x8", 1))
 
 
+
+class StubEmulator:
+    def __init__(self, result):
+        self.result = result
+
+    def check(self, typeid, target):
+        return self.result
+
+
+class LegacyHandlerTests(unittest.TestCase):
+    def _legacy_elf(self, prov, emulator_result=cc.CFI_PASS, symbols=None):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        class Elf:
+            symbols_by_name = {"__cfi_slowpath": [object()]}
+            insns = []
+            insn_index = {0x1000: 0}
+            text_addr = 0
+            text_size = 0x100
+
+            def relocations(self):
+                return [(".rela.text", 0x1000, 283, SimpleNamespace(name="__cfi_slowpath"), 0)]
+
+            def function_for(self, addr):
+                return (0x1000, 0x1100, "func")
+
+            def symbol_at(self, addr):
+                return "static_target"
+
+        elf = Elf()
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        with mock.patch.object(cc, "trace_reg", return_value=prov), \
+             mock.patch.object(cc, "extract_typeid_before", return_value=0x1234):
+            cc.handle_legacy(elf, {}, symbols or {}, report, StubEmulator(emulator_result))
+        return report
+
+    def test_static_target_pass(self):
+        report = self._legacy_elf(cc.Prov("static_addr", static_addr=0x20), cc.CFI_PASS)
+        self.assertEqual(report.status(), "PASS")
+
+    def test_static_target_fail(self):
+        report = self._legacy_elf(cc.Prov("static_addr", static_addr=0x20), cc.CFI_FAIL)
+        self.assertEqual(report.status(), "FAIL")
+        self.assertIn("legacy_static_target_fail", [i.code for i in report.failures()])
+
+    def test_static_target_unknown_incomplete(self):
+        report = self._legacy_elf(cc.Prov("static_addr", static_addr=0x20), cc.CFI_UNKNOWN)
+        self.assertEqual(report.status(), "INCOMPLETE")
+
+    def test_runtime_load_incomplete(self):
+        report = self._legacy_elf(cc.Prov("load"))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("legacy_runtime_target", [i.code for i in report.warnings()])
+
+    def test_resolver_symbol_not_in_map_incomplete(self):
+        prov = cc.Prov("resolver_call", call_symbol="find_kernel_symbol_exact", string="missing_symbol")
+        report = self._legacy_elf(prov, symbols={})
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("legacy_symbol_not_in_system_map", [i.code for i in report.warnings()])
+
+    def test_kallsyms_raw_call_fail(self):
+        prov = cc.Prov("resolver_call", call_symbol="find_kernel_symbol_exact", string="kernel_sym")
+        report = self._legacy_elf(prov, cc.CFI_FAIL, symbols={"kernel_sym": [(0x2000, "T", "--------")]})
+        self.assertEqual(report.status(), "FAIL")
+        self.assertIn("legacy_raw_kallsyms_call", [i.code for i in report.failures()])
+
+    def test_no_slowpath_fail(self):
+        from types import SimpleNamespace
+
+        class Elf:
+            symbols_by_name = {}
+            relocations = lambda self: []
+            function_for = lambda self, addr: None
+            symbol_at = lambda self, addr: None
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.handle_legacy(Elf(), {}, {}, report, StubEmulator(cc.CFI_PASS))
+        self.assertEqual(report.status(), "FAIL")
+        self.assertIn("legacy_no_slowpath", [i.code for i in report.failures()])
+
+    def test_site_outside_function_incomplete(self):
+        from types import SimpleNamespace
+
+        class Elf:
+            symbols_by_name = {"__cfi_slowpath": [object()]}
+            insn_index = {}
+
+            def relocations(self):
+                return [(".rela.text", 0x1000, 283, SimpleNamespace(name="__cfi_slowpath"), 0)]
+
+            def function_for(self, addr):
+                return None
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.handle_legacy(Elf(), {}, {}, report, StubEmulator(cc.CFI_PASS))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("legacy_site_outside_function", [i.code for i in report.warnings()])
+
+
+class KcfiHandlerTests(unittest.TestCase):
+    def _kcfi_report(self, prov, hash_val=0x12345678, data_blob=b"\x78\x56\x34\x12"):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        insn_list = disasm("00013fd6", 0x1000)  # blr x8
+
+        class Elf:
+            symbols_by_name = {"__kcfi_typeid_f": [object()]}
+            insns = insn_list
+            text_addr = 0
+            text_size = 0x100
+            text_data = data_blob
+
+            def function_for(self, addr):
+                return (0x1000, 0x1010, "f")
+
+            def symbol_at(self, addr):
+                return "target"
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        with mock.patch.object(cc, "extract_kcfi_hash_before", return_value=(hash_val, "ok")), \
+             mock.patch.object(cc, "trace_reg", return_value=prov):
+            cc.handle_kcfi(Elf(), {}, {}, report)
+        return report
+
+    def test_zero_sites_incomplete(self):
+        from unittest import mock
+
+        class Elf:
+            symbols_by_name = {"__kcfi_typeid_f": [object()]}
+            insns = []
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.handle_kcfi(Elf(), {}, {}, report)
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("kcfi_no_check_sites", [i.code for i in report.warnings()])
+
+    def test_unprotected_branch_incomplete(self):
+        from unittest import mock
+
+        insn_list = disasm("00013fd6", 0x1000)
+        class Elf:
+            symbols_by_name = {"__kcfi_typeid_f": [object()]}
+            insns = insn_list
+            def function_for(self, addr):
+                return (0x1000, 0x1010, "f")
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.handle_kcfi(Elf(), {}, {}, report)
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("kcfi_unprotected_indirect_branch", [i.code for i in report.warnings()])
+
+    def test_dynamic_load_incomplete(self):
+        report = self._kcfi_report(cc.Prov("load"))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("kcfi_runtime_load_target", [i.code for i in report.warnings()])
+
+    def test_static_target_prefix_pass(self):
+        report = self._kcfi_report(
+            cc.Prov("static_addr", static_addr=4),
+            hash_val=0x12345678,
+            data_blob=bytes.fromhex("78563412") + b"\x00" * 8,
+        )
+        self.assertEqual(report.status(), "PASS")
+
+    def test_static_target_prefix_mismatch_fail(self):
+        report = self._kcfi_report(
+            cc.Prov("static_addr", static_addr=4),
+            hash_val=0x12345678,
+            data_blob=b"\x00" * 12,
+        )
+        self.assertEqual(report.status(), "FAIL")
+        self.assertIn("kcfi_static_mismatch", [i.code for i in report.failures()])
+
+
+class GateDetectionTests(unittest.TestCase):
+    def test_renamed_runtime_code_literal_fails(self):
+        class Sec:
+            name = ".rodata"
+            def __getitem__(self, key):
+                return "SHT_PROGBITS"
+            def data(self):
+                return b"module_alloc\x00set_memory_x\x00"
+
+        class Elf:
+            symbols_by_name = {}
+            sections = [Sec()]
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.detect_permanent_gates(Elf(), {"cfi_mode": "legacy", "cfi_enforced": True}, report)
+        self.assertEqual(report.status(), "FAIL")
+        self.assertIn("permanent_gate_runtime_code", [i.code for i in report.failures()])
+
+    def test_gate_symbol_fails(self):
+        class Elf:
+            symbols_by_name = {"ksu_permanent_gate_create": [object()]}
+            sections = []
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.detect_permanent_gates(Elf(), {"cfi_mode": "kcfi", "cfi_enforced": True}, report)
+        self.assertEqual(report.status(), "FAIL")
+        self.assertIn("permanent_gate_cfi_incompatible", [i.code for i in report.failures()])
+
+    def test_raw_relocation_pointer_fails(self):
+        class Sec:
+            name = ".rela.data"
+        class Sym(dict):
+            name = "my_func"
+        sym = Sym(st_shndx=1, st_value=0x10, st_info={"type": "STT_FUNC"})
+
+        class Elf:
+            text_index = 1
+            text_addr = 0
+            text_size = 0x100
+            all_symbols_at_addr = {0x10: [("my_func", "STT_FUNC")]}
+            symbols_by_name = {"my_func": [{"st_info": {"type": "STT_FUNC"}}]}
+            def relocations(self):
+                return [(".rela.data", 0, 257, sym, 0)]
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.check_legacy_relocations(Elf(), report)
+        self.assertEqual(report.status(), "FAIL")
+        self.assertIn("legacy_non_cfi_jt_pointer", [i.code for i in report.failures()])
+
+    def test_cfi_jt_relocation_passes(self):
+        class Sym(dict):
+            name = "my_func.cfi_jt"
+        sym = Sym(st_shndx=1, st_value=0x10, st_info={"type": "STT_FUNC"})
+
+        class Elf:
+            text_index = 1
+            text_addr = 0
+            text_size = 0x100
+            all_symbols_at_addr = {0x10: [("my_func.cfi_jt", "STT_FUNC")]}
+            symbols_by_name = {"my_func.cfi_jt": [{"st_info": {"type": "STT_FUNC"}}]}
+            def relocations(self):
+                return [(".rela.data", 0, 257, sym, 0)]
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.check_legacy_relocations(Elf(), report)
+        self.assertEqual(report.status(), "PASS")
+
+
+class LegacyTargetRangeTests(unittest.TestCase):
+    def test_static_target_outside_module_text_fails(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        class Elf:
+            symbols_by_name = {"__cfi_slowpath": [object()]}
+            insns = []
+            insn_index = {0x1000: 0}
+            text_addr = 0x2000
+            text_size = 0x100
+
+            def relocations(self):
+                return [(".rela.text", 0x1000, 283, SimpleNamespace(name="__cfi_slowpath"), 0)]
+
+            def function_for(self, addr):
+                return (0x1000, 0x1100, "func")
+
+            def symbol_at(self, addr):
+                return "outside"
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        with mock.patch.object(cc, "trace_reg", return_value=cc.Prov("static_addr", static_addr=0x1234)), \
+             mock.patch.object(cc, "extract_typeid_before", return_value=0x1234):
+            cc.handle_legacy(Elf(), {}, {}, report, StubEmulator(cc.CFI_PASS))
+        self.assertEqual(report.status(), "FAIL")
+        self.assertIn("legacy_static_target_outside_text", [i.code for i in report.failures()])
+
+
 if __name__ == "__main__":
     unittest.main()

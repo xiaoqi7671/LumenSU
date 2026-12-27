@@ -95,10 +95,19 @@ python3 tools/cfi_check.py --kmi android16-6.12 \
   --json cfi-android16-6.12.json
 ```
 
-退出码：`0` 通过，`1` 发现 FAIL，`2` 参数或资源数据错误。当前分支的 9 个模块都会返回
-`FAIL`：5.10/5.15 同时报永久 Gate 与 `is_module_text_address` 裸 kallsyms 调用；6.1+ 报永久
-Gate 缺少 KCFI 类型哈希。这是符合事实的结果，重做 Gate 方案前不应绕过，也不要把该检查
-改为仅警告。
+结果分为四态，退出码与 JSON `status` 对应：
+
+| 状态 | 含义 | 退出码 |
+|---|---|---|
+| `PASS` | 所有检查完成且全部通过，无 FAIL、无未决项 | 0 |
+| `FAIL` | 已确定违反 CFI/编译约束（Gate、错误类型哈希、非 `.cfi_jt` 指针等） | 1 |
+| `INCOMPLETE` | 有 WARN/未决项（运行时 load 目标、未解析哈希、未覆盖调用点、零调用点等），不能证明通过 | 3 |
+| `ERROR` | 参数/资源缺失或校验失败、ELF/JSON 解析错误等工具自身不能完成 | 2 |
+
+当前分支的 9 个旧模块都会返回 `FAIL`：5.10/5.15 同时报永久 Gate 与
+`is_module_text_address` 裸 kallsyms 调用；6.1+ 报永久 Gate 缺少 KCFI 类型哈希；部分
+KMI 还可能同时带有 `INCOMPLETE` 的未决调用点警告。这是符合事实的结果，重做 Gate 方案前
+不应绕过，也不要把该检查改为仅警告。
 
 检查器覆盖：
 
@@ -110,12 +119,14 @@ Gate 缺少 KCFI 类型哈希。这是符合事实的结果，重做 Gate 方案
 3. KCFI：扫描每个带 `brk #0x8228` 的间接调用点，提取调用点期望类型哈希；静态模块目标
    读取模块内 `target-4` 哈希对比；运行时 `find_kernel_symbol_exact` 等解析出的内核符号用
    `System.map` + `vmlinux` 类型哈希对比。
-4. 永久 Gate 策略检查：检测 `ksu_permanent_gate_*` / Gate 模板符号并与严格 CFI 冲突判定。
+4. 永久 Gate 策略检查：检测 `ksu_permanent_gate_*` / `gate_template_*` 符号，以及
+   `module_alloc` / `set_memory_x` / `set_memory_ro` / `set_memory_rw` 等运行期分配或修改
+   可执行页的导入符号/字符串，避免 Gate 改名后漏检无 CFI 元数据的裸可执行页。
 
 限制（必须在评审时保留）：
 
 - 通过 `file->f_op`、全局指针、结构体字段等在运行时取得的目标，离线静态检查无法确定其
-  类型；检查器会汇总为 WARN，仍需源码审查和真机/后续验证。
+  类型；检查器会汇总为 WARN 并将整体结果降为 `INCOMPLETE`，仍需源码审查和真机/后续验证。
 - 检查器验证的是 CFI 兼容性，不是模块全部业务逻辑正确性；通过不代表没有其他运行时问题。
 - 资源来自对应 DDK 的预构建内核；如果发布 KMI 镜像或内核配置变化，必须重新生成对应
   `tools/cfi-data/<KMI>/`。
@@ -142,7 +153,9 @@ python3 tools/verify_cfi_data.py
 - `.github/workflows/build.yml`
   - `build-lkm` 编译 9 个 KMI 后上传产物。
   - 新增 `cfi-check` 矩阵任务：在干净的 Ubuntu runner 上安装 `pyelftools`、`capstone`，
-    使用仓库内 `tools/cfi-data` 检查全部 9 个 `kernelsu.ko`；**失败即阻断**。
+    先运行 `tools/test_cfi_check.py` 单测，再使用仓库内 `tools/cfi-data` 检查全部 9 个
+    `kernelsu.ko`；必须 **退出码为 0 且 JSON `status == "PASS"`**，`FAIL`/`INCOMPLETE`/
+    `ERROR` 都阻断，不再把 WARN 包装成 PASS。
   - `build-android` 的 `needs` 增加 `cfi-check`，同时 APK 验证步骤对四个 ABI 调用
     `tools/verify_bundle.py`，检查签名、包名、版本、内嵌 ksud 与独立 ksud 一致性、以及
     9 个 LKM 中的 package/version/签名哈希。
