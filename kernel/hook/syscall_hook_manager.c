@@ -244,6 +244,37 @@ static int __init ksu_register_sys_enter(void)
 }
 #endif
 
+
+static void ksu_syscall_hook_manager_cleanup_failed_init(void)
+{
+    int dispatcher_nr = READ_ONCE(ksu_dispatcher_nr);
+    int ret;
+
+    WRITE_ONCE(ksu_hook_manager_accepting, false);
+    smp_mb();
+    ksu_unregister_syscall_hook(__NR_setresuid);
+    ksu_unregister_syscall_hook(__NR_execve);
+    ksu_unregister_syscall_hook(__NR_execveat);
+    ksu_unregister_syscall_hook(__NR_newfstatat);
+    ksu_unregister_syscall_hook(__NR_faccessat);
+
+    if (dispatcher_nr < 0)
+        return;
+    ret = ksu_syscall_table_unhook(dispatcher_nr);
+    if (!ret) {
+        WRITE_ONCE(ksu_dispatcher_nr, -1);
+        return;
+    }
+    /*
+     * The dispatcher entry is still in sys_call_table.  Keep
+     * ksu_dispatcher_nr visible so lifecycle rollback / unload stays
+     * fail-closed instead of releasing module text still reachable from the
+     * table.
+     */
+    pr_emerg("hook_manager: failed to roll back dispatcher slot %d: %d; keeping module fail-closed\n",
+             dispatcher_nr, ret);
+}
+
 static bool ksu_hook_manager_quiesced;
 
 static int ksu_syscall_hook_manager_quiesce(void)
@@ -419,7 +450,8 @@ int __init ksu_syscall_hook_manager_init(void)
     smp_mb();
     ret = ksu_register_sys_enter();
     if (ret) {
-        pr_emerg("hook_manager: sys_enter registration failed: %d; aborting syscall hooks\n", ret);
+        pr_emerg("hook_manager: sys_enter registration failed: %d; rolling back syscall hooks\n", ret);
+        ksu_syscall_hook_manager_cleanup_failed_init();
         return ret;
     }
 #endif
