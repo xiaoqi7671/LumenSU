@@ -590,15 +590,6 @@ int ksu_install_file_wrapper(int fd)
     }
     if (wrapper_sec)
         wrapper_sec->sid = ksu_file_sid;
-    /*
-     * Use the normally compiled static inode fops.  Idle inode/dentry
-     * references (for example through an O_PATH fd) can outlive the wrapper
-     * file and still hold pointers into module text, so publishing this fops
-     * marks the wrapper as used and makes module quiesce fail-closed.
-     */
-    WRITE_ONCE(ksu_file_wrapper_ever_installed, true);
-    wrapper_inode->i_fop = &ksu_file_wrapper_inode_fops;
-
     struct path *orig_path = kmalloc(sizeof(struct path), GFP_KERNEL);
     if (!orig_path) {
         ret = -ENOMEM;
@@ -606,6 +597,14 @@ int ksu_install_file_wrapper(int fd)
     }
     *orig_path = orig_file->f_path;
     path_get(orig_path);
+    /*
+     * Use the normally compiled static inode fops.  Idle inode/dentry
+     * references (for example through an O_PATH fd) can outlive the wrapper
+     * file and still hold pointers into module text, so publish this fops only
+     * once all failure points have passed, and mark module unload fail-closed.
+     */
+    WRITE_ONCE(ksu_file_wrapper_ever_installed, true);
+    wrapper_inode->i_fop = &ksu_file_wrapper_inode_fops;
     // Some applications (such as screen) won't work if the tty's path is weird,
     // Therefore, we use d_dname to spoof it to return the path to the original file.
     wrapper_file->f_path.dentry->d_fsdata = orig_path;
