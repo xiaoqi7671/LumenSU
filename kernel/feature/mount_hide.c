@@ -368,12 +368,12 @@ static bool ksu_should_hide_mount_for_current(void)
  */
 /* Raw kernel show/open calls are the only CFI-exempt leaves; they never call
  * back into module code. */
-static int __nocfi ksu_raw_call_orig_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn orig)
+static noinline int __nocfi ksu_raw_call_orig_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn orig)
 {
     return orig(m, mnt);
 }
 
-static int __nocfi ksu_raw_call_orig_open(struct inode *inode, struct file *file, ksu_proc_open_fn orig)
+static noinline int __nocfi ksu_raw_call_orig_open(struct inode *inode, struct file *file, ksu_proc_open_fn orig)
 {
     return orig(inode, file);
 }

@@ -271,22 +271,27 @@ class StubEmulator:
 
 
 class LegacyHandlerTests(unittest.TestCase):
-    def _legacy_elf(self, prov, emulator_result=cc.CFI_PASS, symbols=None):
+    # mov x1, x20; bl __cfi_slowpath; blr x20
+    LEGACY_SEQ = "e10314aa0000009480023fd6"
+
+    def _legacy_elf(self, prov, emulator_result=cc.CFI_PASS, symbols=None, insn_hex=None):
         from types import SimpleNamespace
         from unittest import mock
 
+        insn_list = disasm(insn_hex or self.LEGACY_SEQ, 0x1000)
+
         class Elf:
             symbols_by_name = {"__cfi_slowpath": [object()]}
-            insns = []
-            insn_index = {0x1000: 0}
+            insns = insn_list
+            insn_index = {i.address: n for n, i in enumerate(insn_list)}
             text_addr = 0
             text_size = 0x100
 
             def relocations(self):
-                return [(".rela.text", 0x1000, 283, SimpleNamespace(name="__cfi_slowpath"), 0)]
+                return [(".rela.text", 0x1004, 283, SimpleNamespace(name="__cfi_slowpath"), 0)]
 
             def function_for(self, addr):
-                return (0x1000, 0x1100, "func")
+                return (0x1000, 0x1020, "func")
 
             def symbol_at(self, addr):
                 return "static_target"
@@ -311,10 +316,22 @@ class LegacyHandlerTests(unittest.TestCase):
         report = self._legacy_elf(cc.Prov("static_addr", static_addr=0x20), cc.CFI_UNKNOWN)
         self.assertEqual(report.status(), "INCOMPLETE")
 
-    def test_runtime_load_incomplete(self):
+    def test_runtime_load_protected_passes(self):
         report = self._legacy_elf(cc.Prov("load"))
+        self.assertEqual(report.status(), "PASS")
+        self.assertFalse(report.warnings())
+
+    def test_unprotected_legacy_site_incomplete(self):
+        # slowpath call is followed by ret instead of the indirect branch
+        report = self._legacy_elf(cc.Prov("load"), insn_hex="e10314aa00000094c0035fd6")
         self.assertEqual(report.status(), "INCOMPLETE")
-        self.assertIn("legacy_runtime_target", [i.code for i in report.warnings()])
+        self.assertIn("legacy_unprotected_call_site", [i.code for i in report.warnings()])
+
+    def test_legacy_branch_register_mismatch_incomplete(self):
+        # slowpath checks x20, but branch calls x8
+        report = self._legacy_elf(cc.Prov("load"), insn_hex="e10314aa0000009400013fd6")
+        self.assertEqual(report.status(), "INCOMPLETE")
+        self.assertIn("legacy_unprotected_call_site", [i.code for i in report.warnings()])
 
     def test_resolver_symbol_not_in_map_incomplete(self):
         prov = cc.Prov("resolver_call", call_symbol="find_kernel_symbol_exact", string="missing_symbol")
@@ -384,24 +401,20 @@ class KcfiHandlerTests(unittest.TestCase):
         report = cc.Report("kmi", pathlib.Path("x.ko"))
         with mock.patch.object(cc, "extract_kcfi_hash_before", return_value=(hash_val, "ok")), \
              mock.patch.object(cc, "trace_reg", return_value=prov):
-            cc.handle_kcfi(Elf(), {}, {}, report)
+            cc.handle_kcfi(Elf(), {}, {}, report, raw_leaf_specs=())
         return report
 
     def test_zero_sites_incomplete(self):
-        from unittest import mock
-
         class Elf:
             symbols_by_name = {"__kcfi_typeid_f": [object()]}
             insns = []
 
         report = cc.Report("kmi", pathlib.Path("x.ko"))
-        cc.handle_kcfi(Elf(), {}, {}, report)
+        cc.handle_kcfi(Elf(), {}, {}, report, raw_leaf_specs=())
         self.assertEqual(report.status(), "INCOMPLETE")
         self.assertIn("kcfi_no_check_sites", [i.code for i in report.warnings()])
 
     def test_unprotected_branch_incomplete(self):
-        from unittest import mock
-
         insn_list = disasm("00013fd6", 0x1000)
         class Elf:
             symbols_by_name = {"__kcfi_typeid_f": [object()]}
@@ -410,14 +423,30 @@ class KcfiHandlerTests(unittest.TestCase):
                 return (0x1000, 0x1010, "f")
 
         report = cc.Report("kmi", pathlib.Path("x.ko"))
-        cc.handle_kcfi(Elf(), {}, {}, report)
+        cc.handle_kcfi(Elf(), {}, {}, report, raw_leaf_specs=())
         self.assertEqual(report.status(), "INCOMPLETE")
         self.assertIn("kcfi_unprotected_indirect_branch", [i.code for i in report.warnings()])
 
-    def test_dynamic_load_incomplete(self):
+    def test_dynamic_load_protected_passes(self):
         report = self._kcfi_report(cc.Prov("load"))
+        self.assertEqual(report.status(), "PASS")
+        self.assertFalse(report.warnings())
+
+    def test_unprotected_dynamic_load_incomplete(self):
+        # ldr x8, [x8]; blr x8 without the KCFI check prefix
+        insn_list = disasm("080140f900013fd6", 0x1000)
+
+        class Elf:
+            symbols_by_name = {"__kcfi_typeid_f": [object()]}
+            insns = insn_list
+
+            def function_for(self, addr):
+                return (0x1000, 0x1010, "f")
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.handle_kcfi(Elf(), {}, {}, report, raw_leaf_specs=())
         self.assertEqual(report.status(), "INCOMPLETE")
-        self.assertIn("kcfi_runtime_load_target", [i.code for i in report.warnings()])
+        self.assertIn("kcfi_unprotected_indirect_branch", [i.code for i in report.warnings()])
 
     def test_static_target_prefix_pass(self):
         report = self._kcfi_report(
@@ -452,7 +481,7 @@ class KcfiHandlerTests(unittest.TestCase):
                         return (0x1000, 0x1100, "f")
 
                 report = cc.Report("kmi", pathlib.Path("x.ko"))
-                cc.handle_kcfi(Elf(), {}, {}, report)
+                cc.handle_kcfi(Elf(), {}, {}, report, raw_leaf_specs=())
                 self.assertEqual(report.status(), "INCOMPLETE")
                 self.assertIn("kcfi_unresolved_hash", [i.code for i in report.warnings()])
 
@@ -467,7 +496,7 @@ class KcfiHandlerTests(unittest.TestCase):
                 return (0x1000, 0x1010, "f")
 
         report = cc.Report("kmi", pathlib.Path("x.ko"))
-        cc.handle_kcfi(Elf(), {}, {}, report)
+        cc.handle_kcfi(Elf(), {}, {}, report, raw_leaf_specs=())
         self.assertEqual(report.status(), "INCOMPLETE")
 
     def test_static_target_prefix_mismatch_fail(self):
@@ -553,18 +582,20 @@ class LegacyTargetRangeTests(unittest.TestCase):
         from types import SimpleNamespace
         from unittest import mock
 
+        legacy_insns = disasm("e10314aa0000009480023fd6", 0x1000)
+
         class Elf:
             symbols_by_name = {"__cfi_slowpath": [object()]}
-            insns = []
-            insn_index = {0x1000: 0}
+            insns = legacy_insns
+            insn_index = {i.address: n for n, i in enumerate(legacy_insns)}
             text_addr = 0x2000
             text_size = 0x100
 
             def relocations(self):
-                return [(".rela.text", 0x1000, 283, SimpleNamespace(name="__cfi_slowpath"), 0)]
+                return [(".rela.text", 0x1004, 283, SimpleNamespace(name="__cfi_slowpath"), 0)]
 
             def function_for(self, addr):
-                return (0x1000, 0x1100, "func")
+                return (0x1000, 0x1020, "func")
 
             def symbol_at(self, addr):
                 return "outside"
@@ -575,6 +606,130 @@ class LegacyTargetRangeTests(unittest.TestCase):
             cc.handle_legacy(Elf(), {}, {}, report, StubEmulator(cc.CFI_PASS))
         self.assertEqual(report.status(), "FAIL")
         self.assertIn("legacy_static_target_outside_text", [i.code for i in report.failures()])
+
+
+class RawLeafWhitelistTests(unittest.TestCase):
+    """Exact raw-leaf whitelist and structure validation tests."""
+
+    RAW_CALLER = "10c15fb891f28072b100a0721f02116b40000054004530d400013fd6"
+
+    class FuncSym(dict):
+        def __init__(self, name, value, size):
+            super().__init__(
+                st_value=value,
+                st_size=size,
+                st_shndx=1,
+                st_info={"type": "STT_FUNC"},
+            )
+            self.name = name
+
+    def _build(self, include_raw=True, include_inline=False, include_extra=False, break_open=False):
+        segments = [(0x300, self.RAW_CALLER)]
+        if include_raw:
+            segments.append((0x100, "00013fd6" if break_open else "40001fd6"))
+            segments.append((0x110, "40003fd6"))
+            segments.append((0x200, "08000090" + "080140f9" + "08d960f8" + "e00301aa" + "00011fd6"))
+        if include_inline:
+            segments.append((0x500, "1f2003d5" * 8 + "40003fd6"))
+        if include_extra:
+            segments.append((0x400, "1f2003d5" * 8 + "080140f9" + "00013fd6"))
+
+        md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+        md.detail = True
+        insns = []
+        for addr, hex_bytes in segments:
+            insns.extend(md.disasm(bytes.fromhex(hex_bytes), addr))
+        insns.sort(key=lambda i: i.address)
+        relocs = [
+            (".rela.text", 0x200, 275, self.FuncSym("ksu_syscall_table", 0, 1), 0),
+            (".rela.text", 0x204, 286, self.FuncSym("ksu_syscall_table", 0, 1), 0),
+        ]
+        ranges = [(0x300, 0x31c, "caller")]
+        if include_raw:
+            ranges += [
+                (0x100, 0x104, "ksu_raw_call_orig_open"),
+                (0x110, 0x114, "ksu_raw_call_orig_show"),
+                (0x200, 0x214, "ksu_raw_call_orig_syscall"),
+            ]
+        if include_inline:
+            ranges.append((0x500, 0x524, "caller_inlined"))
+        if include_extra:
+            ranges.append((0x400, 0x428, "extra"))
+
+        symbols = {"__kcfi_typeid_f": [object()]}
+        if include_raw:
+            symbols.update({
+                "ksu_raw_call_orig_open": [self.FuncSym("ksu_raw_call_orig_open", 0x100, 4)],
+                "ksu_raw_call_orig_show": [self.FuncSym("ksu_raw_call_orig_show", 0x110, 4)],
+                "ksu_raw_call_orig_syscall": [self.FuncSym("ksu_raw_call_orig_syscall", 0x200, 0x14)],
+            })
+
+        elf = fake_elf(insns, relocs)
+        elf.symbols_by_name = symbols
+        elf.text_addr = 0
+        elf.text_size = 0x600
+        elf.text_data = b""
+        elf.insn_by_addr = {i.address: i for i in insns}
+        elf.function_for = lambda addr: next(
+            ((start, end, name) for start, end, name in ranges if start <= addr < end),
+            None,
+        )
+        return elf
+
+    def _run(self, elf, specs=cc.RAW_LEAF_SPECS):
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.handle_kcfi(elf, {}, {}, report, raw_leaf_specs=specs)
+        return report
+
+    def test_exact_raw_leaf_whitelist_passes(self):
+        report = self._run(self._build())
+        self.assertEqual(report.status(), "PASS")
+        self.assertFalse(report.warnings())
+
+    def test_missing_whitelist_symbol_incomplete(self):
+        # Raw leaves were inlined away, so the exact symbols no longer exist.
+        report = self._run(self._build(include_raw=False))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        missing = [i for i in report.warnings() if i.code == "kcfi_whitelisted_symbol_missing"]
+        self.assertEqual(len(missing), 3)
+
+    def test_inlined_raw_leaf_is_unprotected(self):
+        report = self._run(self._build(include_raw=False, include_inline=True))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        unprotected = [i for i in report.warnings() if i.code == "kcfi_unprotected_indirect_branch"]
+        self.assertEqual(len(unprotected), 1)
+        self.assertEqual(unprotected[0].details.get("function"), "caller_inlined")
+
+    def test_new_unprotected_call_outside_whitelist_fails_incomplete(self):
+        report = self._run(self._build(include_extra=True))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        unprotected = [i for i in report.warnings() if i.code == "kcfi_unprotected_indirect_branch"]
+        self.assertEqual(len(unprotected), 1)
+        self.assertEqual(unprotected[0].details.get("function"), "extra")
+
+    def test_whitelist_structure_mismatch_incomplete(self):
+        report = self._run(self._build(break_open=True))
+        self.assertEqual(report.status(), "INCOMPLETE")
+        mismatch = [i for i in report.warnings() if i.code == "kcfi_raw_leaf_structure_mismatch"]
+        self.assertTrue(any(i.details.get("symbol") == "ksu_raw_call_orig_open" for i in mismatch))
+
+
+class LocalJumpTableTests(unittest.TestCase):
+    def test_clang_switch_jump_table_recognized(self):
+        # adrp x9 (reloc); add x9,x9,#0 (reloc); adr x10,inside;
+        # ldrb w11,[x9,x8]; add x10,x10,x11,lsl#2; br x10
+        insns = disasm("09000090290100916a0000102b6968384a090b8b40011fd6", 0x1000)
+        sec = FakeSym("", 0x2000, 3)
+        elf = fake_elf(insns, [
+            (".rela.text", 0x1000, 275, sec, 0),
+            (".rela.text", 0x1004, 277, sec, 0),
+        ])
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1020, 5))
+
+    def test_non_jump_table_br_not_recognized(self):
+        insns = disasm("00011fd6", 0x1000)
+        elf = fake_elf(insns)
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1010, 0))
 
 
 if __name__ == "__main__":

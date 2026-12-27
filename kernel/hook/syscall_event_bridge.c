@@ -48,7 +48,7 @@ static int ksu_handle_init_mark_tracker(const char __user **filename_user)
     return 0;
 }
 
-static long __nocfi ksu_raw_call_orig_syscall(int orig_nr, const struct pt_regs *regs)
+static noinline long __nocfi ksu_raw_call_orig_syscall(int orig_nr, const struct pt_regs *regs)
 {
     return ksu_syscall_table[orig_nr](regs);
 }

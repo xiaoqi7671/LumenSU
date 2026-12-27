@@ -56,6 +56,28 @@ CFI_FAIL = "FAIL"
 CFI_UNKNOWN = "UNKNOWN"
 
 
+@dataclass(frozen=True)
+class RawLeafSpec:
+    """Explicit whitelist entry for a minimal CFI-exempt raw leaf."""
+
+    symbol: str
+    expected_arg_reg: str | None = None
+    required_reloc_symbols: tuple[str, ...] = ()
+    max_size: int = 96
+
+
+# Exact symbols only.  Do not add prefixes, wildcards, or business callbacks here.
+RAW_LEAF_SPECS = (
+    RawLeafSpec("ksu_raw_call_orig_show", expected_arg_reg="x2", max_size=64),
+    RawLeafSpec("ksu_raw_call_orig_open", expected_arg_reg="x2", max_size=64),
+    RawLeafSpec(
+        "ksu_raw_call_orig_syscall",
+        required_reloc_symbols=("ksu_syscall_table",),
+        max_size=96,
+    ),
+)
+
+
 @dataclass
 class Issue:
     level: str  # FAIL / WARN / INFO
@@ -200,6 +222,364 @@ def is_write_to(insn, target: str) -> bool:
         return False
     first = reg_base(reg_name(insn, 0))
     return first == target
+
+
+def written_gp_regs(insn) -> set[str]:
+    """Return x-register names written by an instruction (best effort)."""
+    m = insn.mnemonic
+    if m in ("cmp", "cmn", "tst", "b", "b.eq", "b.ne", "b.le", "b.gt", "b.ge", "b.lt",
+             "b.lo", "b.ls", "b.hi", "b.hs", "cbz", "cbnz", "tbz", "tbnz", "str", "stp",
+             "stur", "sturb", "sturh", "stp", "ret", "br", "blr", "bl", "bti", "paciasp",
+             "autiasp", "nop", "brk") or m.startswith("b."):
+        return set()
+    regs = set()
+    indices = (0, 1) if m in ("ldp", "ldnp") else (0,)
+    for idx in indices:
+        r = reg_base(reg_name(insn, idx))
+        if r and re.match(r"^x(?:[0-9]|[12][0-9]|30)$", r):
+            regs.add(r)
+    return regs
+
+
+def mem_slot(insn, op_idx: int):
+    """Return (base_reg, disp) for a memory operand, or None."""
+    if op_idx >= len(insn.operands):
+        return None
+    op = insn.operands[op_idx]
+    if op.type != ARM64_OP_MEM or not op.mem.base:
+        return None
+    base = reg_base(insn.reg_name(op.mem.base))
+    if not base:
+        return None
+    return base, int(op.mem.disp)
+
+
+def legacy_spill_slots(elf: ModuleElf, func_start: int, before_idx: int, target_reg: str) -> set[tuple[str, int]]:
+    """Find stack slots holding target_reg shortly before a legacy CFI call."""
+    slots: set[tuple[str, int]] = set()
+    insns = elf.insns
+    j = before_idx - 1
+    steps = 0
+    while j >= 0 and steps < 16 and insns[j].address >= func_start:
+        insn = insns[j]
+        if insn.mnemonic in ("bl", "blr", "br", "ret", "cbz", "cbnz", "tbz", "tbnz") or insn.mnemonic.startswith("b."):
+            break
+        if insn.mnemonic == "str":
+            if reg_base(reg_name(insn, 0)) == target_reg:
+                slot = mem_slot(insn, 1)
+                if slot:
+                    slots.add(slot)
+        elif insn.mnemonic == "stp":
+            slot = mem_slot(insn, 2)
+            if slot:
+                base, disp = slot
+                if reg_base(reg_name(insn, 0)) == target_reg:
+                    slots.add((base, disp))
+                if reg_base(reg_name(insn, 1)) == target_reg:
+                    slots.add((base, disp + 8))
+        j -= 1
+        steps += 1
+    return slots
+
+
+def verify_legacy_slowpath_site(elf: ModuleElf, func_start: int, func_end: int, call_addr: int):
+    """Verify a legacy __cfi_slowpath* call is paired with its indirect branch.
+
+    Returns (ok, reason, typeid, branch_addr, target_reg).  The CFI check is
+    the preceding __cfi_slowpath* call; the indirect branch must consume the
+    same target register (possibly preserved in a callee-saved register or
+    spilled/restored around the call).  If this cannot be proven, callers stay
+    INCOMPLETE instead of assuming protection.
+    """
+    insns = elf.insns
+    idx = elf.insn_index.get(call_addr)
+    if idx is None:
+        return False, "call_site_not_disassembled", None, None, None
+    call_insn = insns[idx]
+    if call_insn.mnemonic != "bl":
+        return False, f"unexpected_call_instruction:{call_insn.mnemonic}", None, None, None
+    typeid = extract_typeid_before(elf, func_start, call_addr)
+    if typeid is None:
+        return False, "typeid_unresolved", None, None, None
+
+    # Resolve the register passed as x1 (the __cfi_slowpath target argument).
+    target_reg = "x1"
+    j = idx - 1
+    steps = 0
+    while j >= 0 and steps < 12 and insns[j].address >= func_start:
+        insn = insns[j]
+        if insn.mnemonic in ("bl", "blr", "br", "ret", "cbz", "cbnz", "tbz", "tbnz") or insn.mnemonic.startswith("b."):
+            break
+        if "x1" in written_gp_regs(insn):
+            if insn.mnemonic == "mov":
+                src = reg_base(reg_name(insn, 1))
+                if src and re.match(r"^x(?:[0-9]|[12][0-9]|30)$", src):
+                    target_reg = src
+            break
+        j -= 1
+        steps += 1
+
+    spilled = legacy_spill_slots(elf, func_start, idx, target_reg)
+    # Callee-saved registers survive the __cfi_slowpath call; compilers often
+    # copy a caller-saved target (e.g. x8) into x19-x28 before the call and
+    # restore it afterwards.
+    callee_saved = {f"x{i}" for i in range(19, 29)}
+    copy_source = {}
+    nearest_write = set()
+    j = idx - 1
+    steps = 0
+    while j >= 0 and steps < 12 and insns[j].address >= func_start:
+        insn = insns[j]
+        for reg in written_gp_regs(insn):
+            if reg in callee_saved and reg not in nearest_write:
+                nearest_write.add(reg)
+                if insn.mnemonic == "mov":
+                    src = reg_base(reg_name(insn, 1))
+                    if src in ({target_reg} | callee_saved):
+                        copy_source[reg] = src
+        j -= 1
+        steps += 1
+    pre_aliases = {target_reg} & callee_saved
+    changed = True
+    while changed:
+        changed = False
+        for dst, src in copy_source.items():
+            if dst not in pre_aliases and src in ({target_reg} | pre_aliases):
+                pre_aliases.add(dst)
+                changed = True
+    aliases = set(pre_aliases)
+    cur = idx + 1
+    steps = 0
+    visited = set()
+    while steps < 32:
+        if cur < 0 or cur >= len(insns) or cur in visited:
+            return False, "indirect_branch_not_found", typeid, None, target_reg
+        visited.add(cur)
+        insn = insns[cur]
+        if not (func_start <= insn.address < func_end):
+            return False, "branch_outside_function", typeid, None, target_reg
+        m = insn.mnemonic
+        if m in ("blr", "br"):
+            br_reg = reg_base(reg_name(insn, 0))
+            if br_reg in aliases:
+                return True, "ok", typeid, insn.address, target_reg
+            return False, f"branch_register_mismatch:{br_reg}", typeid, insn.address, target_reg
+        if m == "b":
+            tgt = imm_value(insn, 0)
+            if tgt is None or tgt not in elf.insn_index:
+                return False, "unresolved_direct_branch", typeid, None, target_reg
+            cur = elf.insn_index[tgt]
+            steps += 1
+            continue
+        if m in ("bl", "ret", "cbz", "cbnz", "tbz", "tbnz") or m.startswith("b."):
+            return False, f"unexpected_control_flow:{m}", typeid, None, target_reg
+
+        if m == "mov":
+            dst = reg_base(reg_name(insn, 0))
+            src = reg_base(reg_name(insn, 1))
+            if dst:
+                if src in aliases:
+                    aliases.add(dst)
+                else:
+                    aliases.discard(dst)
+        elif m in ("ldr", "ldur", "ldp", "ldnp"):
+            if m in ("ldp", "ldnp"):
+                dsts = [reg_base(reg_name(insn, 0)), reg_base(reg_name(insn, 1))]
+                memop = insn.operands[2] if len(insn.operands) >= 3 else None
+            else:
+                dsts = [reg_base(reg_name(insn, 0))]
+                memop = insn.operands[1] if len(insn.operands) >= 2 else None
+            for n, dst in enumerate(dsts):
+                if not dst:
+                    continue
+                loaded_alias = False
+                if memop is not None and memop.type == ARM64_OP_MEM and memop.mem.base:
+                    base = reg_base(insn.reg_name(memop.mem.base))
+                    slot = (base, int(memop.mem.disp) + 8 * n) if base else None
+                    if slot in spilled:
+                        loaded_alias = True
+                if loaded_alias:
+                    aliases.add(dst)
+                else:
+                    aliases.discard(dst)
+        else:
+            for reg in list(aliases):
+                if reg in written_gp_regs(insn):
+                    aliases.discard(reg)
+        cur += 1
+        steps += 1
+    return False, "indirect_branch_window_exceeded", typeid, None, target_reg
+
+
+def is_kcfi_local_jump_table(elf: ModuleElf, func_start: int, func_end: int, idx: int) -> bool:
+    """Recognize Clang's local switch jump table (`adr` base + indexed load + br)."""
+    insns = elf.insns
+    if idx < 0 or idx >= len(insns):
+        return False
+    branch = insns[idx]
+    if branch.mnemonic != "br":
+        return False
+    br_reg = reg_base(reg_name(branch, 0))
+    if not br_reg:
+        return False
+
+    # br xT <- add xT, xBase, xOff
+    add_idx = None
+    j = idx - 1
+    while j >= 0 and idx - j <= 8 and insns[j].address >= func_start:
+        insn = insns[j]
+        if br_reg in written_gp_regs(insn):
+            if insn.mnemonic == "add" and len(insn.operands) >= 3:
+                add_idx = j
+            break
+        j -= 1
+    if add_idx is None:
+        return False
+    add_insn = insns[add_idx]
+    base_reg = reg_base(reg_name(add_insn, 1))
+    off_reg = reg_base(reg_name(add_insn, 2))
+    if not base_reg or not off_reg:
+        return False
+
+    # xBase <- adr <label inside same function>
+    adr_idx = None
+    j = add_idx - 1
+    while j >= 0 and add_idx - j <= 8 and insns[j].address >= func_start:
+        insn = insns[j]
+        if base_reg in written_gp_regs(insn):
+            if insn.mnemonic == "adr":
+                adr_idx = j
+            break
+        j -= 1
+    if adr_idx is None:
+        return False
+    adr_target = imm_value(insns[adr_idx], 1)
+    if adr_target is None or not (func_start <= adr_target < func_end):
+        return False
+
+    # xOff <- indexed load from a relocation-backed table address
+    load_idx = None
+    j = add_idx - 1
+    while j >= 0 and add_idx - j <= 10 and insns[j].address >= func_start:
+        insn = insns[j]
+        if off_reg in written_gp_regs(insn):
+            if insn.mnemonic in ("ldrsw", "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldur"):
+                load_idx = j
+            break
+        j -= 1
+    if load_idx is None:
+        return False
+    load_insn = insns[load_idx]
+    memop = None
+    for op in load_insn.operands:
+        if op.type == ARM64_OP_MEM:
+            memop = op
+            break
+    if memop is None or not memop.mem.index or not memop.mem.base:
+        return False
+    table_reg = reg_base(load_insn.reg_name(memop.mem.base))
+    if not table_reg:
+        return False
+
+    table_add_idx = None
+    j = load_idx - 1
+    while j >= 0 and load_idx - j <= 12 and insns[j].address >= func_start:
+        insn = insns[j]
+        if table_reg in written_gp_regs(insn):
+            if insn.mnemonic == "add":
+                table_add_idx = j
+            break
+        j -= 1
+    if table_add_idx is None:
+        return False
+    return elf.reloc_address_pair(table_reg, table_add_idx) is not None
+
+
+def validate_raw_leaf_specs(elf: ModuleElf, specs, report: Report) -> dict[tuple[str, int], RawLeafSpec]:
+    """Validate exact raw-leaf whitelist entries and return allowed branch sites.
+
+    A whitelist entry is accepted only when the exact symbol exists as a small
+    leaf function containing exactly one unprotected indirect branch (fits the
+    expected argument/relocation shape) and no direct calls.  Missing symbols or
+    structural mismatches are warnings (INCOMPLETE), never silent acceptance.
+    """
+    allowed: dict[tuple[str, int], RawLeafSpec] = {}
+    insns = getattr(elf, "insns", [])
+    for spec in specs:
+        syms = [
+            s for s in elf.symbols_by_name.get(spec.symbol, [])
+            if _symbol_type(s) == "STT_FUNC"
+        ]
+        if not syms:
+            report.warn(
+                "kcfi_whitelisted_symbol_missing",
+                f"白名单 raw leaf 符号 {spec.symbol} 不存在；无法确认该豁免仍对应预期函数",
+                symbol=spec.symbol,
+            )
+            continue
+        sym = syms[0]
+        start = int(sym["st_value"])
+        size = int(sym.get("st_size", 0)) if hasattr(sym, "get") else int(sym["st_size"])
+        end = start + size
+        if size <= 0 or size > spec.max_size or not (elf.text_addr <= start < end <= elf.text_addr + elf.text_size):
+            report.warn(
+                "kcfi_raw_leaf_structure_mismatch",
+                f"白名单 raw leaf {spec.symbol} 的地址/尺寸不符合预期（0x{start:x}, size={size}）",
+                symbol=spec.symbol,
+            )
+            continue
+        body = [i for i in insns if start <= i.address < end]
+        if not body:
+            report.warn(
+                "kcfi_raw_leaf_structure_mismatch",
+                f"白名单 raw leaf {spec.symbol} 没有可反汇编的函数体",
+                symbol=spec.symbol,
+            )
+            continue
+        direct_calls = [i for i in body if i.mnemonic == "bl"]
+        branches = [i for i in body if i.mnemonic in ("blr", "br")]
+        reason = None
+        if direct_calls:
+            reason = "包含直接调用，不是最小 raw leaf"
+        elif len(branches) != 1:
+            reason = f"间接分支数量为 {len(branches)}，预期仅为 1 个"
+        elif spec.expected_arg_reg:
+            br_reg = reg_base(reg_name(branches[0], 0))
+            if br_reg != spec.expected_arg_reg:
+                reason = f"分支目标寄存器 {br_reg} != 预期 {spec.expected_arg_reg}"
+        if reason is None and spec.required_reloc_symbols:
+            rels = list(elf.relocations())
+            required = set(spec.required_reloc_symbols)
+            found = any(
+                start <= off < end and sym_r is not None and sym_r.name in required
+                for _sec, off, _rtype, sym_r, _addend in rels
+            )
+            if not found:
+                reason = f"缺少预期重定位符号 {','.join(sorted(required))}"
+            else:
+                br_reg = reg_base(reg_name(branches[0], 0))
+                loaded = any(
+                    br_reg in written_gp_regs(i) and i.mnemonic in ("ldr", "ldur", "ldp", "ldnp")
+                    for i in body
+                )
+                if not loaded:
+                    reason = f"分支目标寄存器 {br_reg} 不是由函数体内存加载取得"
+        if reason is not None:
+            report.warn(
+                "kcfi_raw_leaf_structure_mismatch",
+                f"白名单 raw leaf {spec.symbol} 结构不符合预期：{reason}",
+                symbol=spec.symbol,
+            )
+            continue
+        allowed[(spec.symbol, branches[0].address)] = spec
+    return allowed
+
+
+def _symbol_type(sym) -> str:
+    try:
+        return sym["st_info"]["type"]
+    except Exception:
+        return "STT_FUNC"
 
 
 class LegacyCfiCheck:
@@ -976,7 +1356,7 @@ def handle_legacy(elf: ModuleElf, meta: dict, symbols: dict, report: Report, emu
 
     checked = 0
     total_relocs = 0
-    runtime_targets = []
+    protected_dynamic = 0
     for sec_name, off, rtype, sym, addend in elf.relocations():
         if rtype not in (282, 283):
             continue
@@ -999,9 +1379,23 @@ def handle_legacy(elf: ModuleElf, meta: dict, symbols: dict, report: Report, emu
                 f"{func_name} @0x{call_addr:x} 的 __cfi_slowpath* 调用点无法在反汇编中定位",
             )
             continue
-        # x1 holds target; find its provenance.
+        # Verify both the protection call and the matching indirect branch.
+        site_ok, site_reason, typeid, branch_addr, target_reg = verify_legacy_slowpath_site(
+            elf, func_start, func_end, call_addr
+        )
+        if not site_ok:
+            report.incomplete(
+                "legacy_unprotected_call_site",
+                f"{func_name} @0x{call_addr:x} 的 __cfi_slowpath* 调用未能证明与后续间接分支配对"
+                f"（原因={site_reason}），不能静默通过",
+                function=func_name, call_address=f"0x{call_addr:x}",
+                reason=site_reason,
+                branch_address=f"0x{branch_addr:x}" if branch_addr is not None else None,
+                target_register=target_reg,
+            )
+            continue
+        # x1 held the target; find its provenance for static/resolver checks.
         p = trace_reg(elf, func_start, call_addr, "x1")
-        typeid = extract_typeid_before(elf, func_start, call_addr)
         checked += 1
         if p.kind == "resolver_call" or (p.kind == "static_addr" and p.note and LEGACY_RESOLVER_RE.search(p.note)):
             target_name = p.string
@@ -1091,24 +1485,25 @@ def handle_legacy(elf: ModuleElf, meta: dict, symbols: dict, report: Report, emu
                     f"{func_name} @0x{call_addr:x} 的静态目标 {name} (0x{taddr:x}) 的 __cfi_check 模拟返回 UNKNOWN，无法证明安全",
                     function=func_name, call_address=f"0x{call_addr:x}", target=name,
                 )
-        elif p.kind == "load":
-            runtime_targets.append((func_name, call_addr))
         else:
-            report.incomplete(
-                "legacy_unknown_target",
-                f"{func_name} @0x{call_addr:x} 的 CFI 调用目标来源无法解析（kind={p.kind}），不能静默通过",
-                function=func_name, call_address=f"0x{call_addr:x}",
+            # Call site has a verified __cfi_slowpath call paired with its
+            # indirect branch.  A runtime-loaded target is checked by the
+            # kernel at runtime; track it as protected instead of warning.
+            protected_dynamic += 1
+            report.info(
+                "legacy_dynamic_target_protected",
+                f"{func_name} @0x{call_addr:x} 的目标来源为 {p.kind}，但调用点已由 __cfi_slowpath*"
+                f" 与后续 {target_reg} 间接分支配对保护",
+                function=func_name, call_address=f"0x{call_addr:x}", provenance=p.kind,
+                branch_address=f"0x{branch_addr:x}" if branch_addr is not None else None,
             )
     report.info("legacy_slowpath_sites", f"共扫描 {checked}/{total_relocs} 个 __cfi_slowpath* 调用点")
     if total_relocs == 0:
         report.incomplete("legacy_no_sites", "未枚举到任何 __cfi_slowpath* 重定位调用点，覆盖范围无法确认")
-    if runtime_targets:
-        examples = ", ".join(f"{n}@0x{a:x}" for n, a in runtime_targets[:4])
-        report.incomplete(
-            "legacy_runtime_target",
-            f"{len(runtime_targets)} 个 CFI 间接调用通过结构体/全局指针运行时取得目标（如 {examples}）；"
-            "离线无法证明其类型，需靠源码审查与真机/模拟验证覆盖",
-            count=len(runtime_targets),
+    if protected_dynamic:
+        report.info(
+            "legacy_dynamic_targets",
+            f"{protected_dynamic} 个调用点的目标由运行时动态取得，但调用点已与 __cfi_slowpath* 配对，由内核 CFI 在运行时校验",
         )
 
 
@@ -1226,13 +1621,18 @@ def extract_kcfi_hash_before(elf: ModuleElf, func_start: int, idx: int):
 
     return expected, "ok"
 
-def handle_kcfi(elf: ModuleElf, meta: dict, symbols: dict, report: Report):
+def handle_kcfi(elf: ModuleElf, meta: dict, symbols: dict, report: Report, raw_leaf_specs=None):
     if not any(n.startswith("__kcfi_typeid_") for n in elf.symbols_by_name):
         report.fail("kcfi_no_typeids", "KMI 为 KCFI，但模块没有 __kcfi_typeid_* 符号，可能未按 KCFI 编译")
+    specs = RAW_LEAF_SPECS if raw_leaf_specs is None else raw_leaf_specs
+    raw_leaf_branches = validate_raw_leaf_specs(elf, specs, report)
     checked_sites = 0
     total_indirect = 0
     checked_static = 0
     checked_kallsyms = 0
+    checked_dynamic = 0
+    checked_whitelisted = 0
+    local_jump_tables = 0
     for idx, insn in enumerate(elf.insns):
         if insn.mnemonic not in ("blr", "br"):
             continue
@@ -1245,14 +1645,29 @@ def handle_kcfi(elf: ModuleElf, meta: dict, symbols: dict, report: Report):
             )
             continue
         func_start, func_end, func_name = fn
+        if insn.mnemonic == "br" and is_kcfi_local_jump_table(elf, func_start, func_end, idx):
+            local_jump_tables += 1
+            report.info(
+                "kcfi_local_jump_table",
+                f"{func_name} @0x{insn.address:x} 的 br 为局部 switch 跳转表，不是跨函数间接调用",
+            )
+            continue
         hash_val, reason = extract_kcfi_hash_before(elf, func_start, idx)
         if hash_val is None:
             if reason == "unprotected":
-                report.incomplete(
-                    "kcfi_unprotected_indirect_branch",
-                    f"{func_name} @0x{insn.address:x} 的 {insn.mnemonic} 前未发现 KCFI 检查前缀（brk #0x8228），不能静默通过",
-                    function=func_name, call_address=f"0x{insn.address:x}",
-                )
+                if (func_name, insn.address) in raw_leaf_branches:
+                    checked_whitelisted += 1
+                    report.info(
+                        "kcfi_whitelisted_raw_leaf",
+                        f"{func_name} @0x{insn.address:x} 的未受 KCFI 保护分支属于已精确校验的 raw leaf 白名单",
+                        function=func_name, call_address=f"0x{insn.address:x}",
+                    )
+                else:
+                    report.incomplete(
+                        "kcfi_unprotected_indirect_branch",
+                        f"{func_name} @0x{insn.address:x} 的 {insn.mnemonic} 前未发现 KCFI 检查前缀（brk #0x8228），不能静默通过",
+                        function=func_name, call_address=f"0x{insn.address:x}",
+                    )
             else:
                 report.incomplete(
                     "kcfi_unresolved_hash",
@@ -1337,11 +1752,17 @@ def handle_kcfi(elf: ModuleElf, meta: dict, symbols: dict, report: Report):
                         "kcfi_kallsyms_unknown_symbol",
                         f"{func_name} @0x{insn.address:x} 运行时解析的符号 {target_name} 不在 System.map 文本符号中",
                     )
-        elif p.kind == "load":
-            report.incomplete(
-                "kcfi_runtime_load_target",
-                f"{func_name} @0x{insn.address:x} 的 KCFI 间接调用目标在运行时由内存/全局加载取得，离线无法验证目标类型哈希",
-                function=func_name, call_address=f"0x{insn.address:x}",
+        elif p.kind in ("load", "unknown"):
+            # extract_kcfi_hash_before() above already proved this call site
+            # has the strict KCFI check prefix.  A runtime-loaded target is
+            # checked by that code at runtime; do not misreport the call as
+            # unprotected merely because its target provenance is dynamic.
+            checked_dynamic += 1
+            report.info(
+                "kcfi_dynamic_target_protected",
+                f"{func_name} @0x{insn.address:x} 的目标来源为 {p.kind}，"
+                "但调用点已通过严格 KCFI 前缀校验（类型哈希在运行时检查）",
+                function=func_name, call_address=f"0x{insn.address:x}", provenance=p.kind,
             )
         else:
             report.incomplete(
@@ -1352,7 +1773,8 @@ def handle_kcfi(elf: ModuleElf, meta: dict, symbols: dict, report: Report):
     report.info(
         "kcfi_sites",
         f"共扫描 {total_indirect} 个间接分支，其中 {checked_sites} 个带 KCFI 检查前缀"
-        f"（静态模块目标 {checked_static}，运行时解析符号 {checked_kallsyms}）",
+        f"（静态模块目标 {checked_static}，运行时解析符号 {checked_kallsyms}，动态目标 {checked_dynamic}），"
+        f"局部跳转表 {local_jump_tables} 个，精确白名单 raw leaf 分支 {checked_whitelisted} 个",
     )
     if checked_sites == 0:
         report.incomplete("kcfi_no_check_sites", "未识别到任何 KCFI 检查调用点，覆盖范围无法确认")

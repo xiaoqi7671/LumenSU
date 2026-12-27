@@ -113,20 +113,33 @@ KMI 还可能同时带有 `INCOMPLETE` 的未决调用点警告。这是符合�
 
 1. 模块插桩模式与 KMI 是否一致（legacy 必须有 `__cfi_slowpath*`，KCFI 必须有
    `__kcfi_typeid_*`）。
-2. legacy：扫描每个 `__cfi_slowpath*` 调用点，回溯 `x1` 目标来源；对静态已知或
-   kallsyms 解析出的目标，用仓库内 `__cfi_check` 机器码模拟校验；同时检查数据重定位函数
-   指针是否指向编译器生成的 `.cfi_jt` 跳板，而非裸函数入口/Gate 模板。
-3. KCFI：扫描每个带 `brk #0x8228` 的间接调用点，提取调用点期望类型哈希；静态模块目标
-   读取模块内 `target-4` 哈希对比；运行时 `find_kernel_symbol_exact` 等解析出的内核符号用
-   `System.map` + `vmlinux` 类型哈希对比。
+2. legacy：扫描每个 `__cfi_slowpath*` 调用点，回溯 `x1` 目标来源，并验证该
+   `__cfi_slowpath*` 调用点确实与后续间接分支使用同一个目标寄存器（支持 callee-saved
+   寄存器以及栈槽保存/恢复别名）；无法证明配对时保持 `INCOMPLETE`。对静态已知或
+   kallsyms 解析出的目标，用仓库内 `__cfi_check` 机器码模拟校验；目标虽由结构体/全局
+   指针动态取得但调用点已与 `__cfi_slowpath*` 配对时，记录
+   `legacy_dynamic_target_protected` INFO，由内核 CFI 在运行时校验。同时检查数据重定位
+   函数指针是否指向编译器生成的 `.cfi_jt` 跳板，而非裸函数入口/Gate 模板。
+3. KCFI：扫描每个间接调用点，要求调用点具有完整且合法的 KCFI 检查前缀；提取调用点
+   期望类型哈希，静态模块目标读取模块内 `target-4` 哈希对比，运行时
+   `find_kernel_symbol_exact` 等解析出的内核符号用 `System.map` + `vmlinux` 类型哈希
+   对比。已带有效 KCFI 前缀的动态加载目标记录 `kcfi_dynamic_target_protected` INFO，
+   而不是误报未保护调用。Clang 局部 switch 跳转表（`adr`/`adrp+add`、索引加载、
+   `add`、`br`）记录 `kcfi_local_jump_table` INFO。只有最小 raw leaf 可以通过
+   `RAW_LEAF_SPECS` 的精确白名单豁免：绑定精确符号、预期参数寄存器/必要重定位、尺寸
+   上限，并要求函数体内恰好一个间接分支、无直接 `bl`；白名单符号缺失或结构不符都报
+   WARN/`INCOMPLETE`，不会静默放行。
 4. 永久 Gate 策略检查：检测 `ksu_permanent_gate_*` / `gate_template_*` 符号，以及
    `module_alloc` / `set_memory_x` / `set_memory_ro` / `set_memory_rw` 等运行期分配或修改
    可执行页的导入符号/字符串，避免 Gate 改名后漏检无 CFI 元数据的裸可执行页。
 
 限制（必须在评审时保留）：
 
-- 通过 `file->f_op`、全局指针、结构体字段等在运行时取得的目标，离线静态检查无法确定其
-  类型；检查器会汇总为 WARN 并将整体结果降为 `INCOMPLETE`，仍需源码审查和真机/后续验证。
+- 通过 `file->f_op`、全局指针、结构体字段等在运行时取得的目标，若调用点没有可验证的
+  legacy `__cfi_slowpath*` 配对或 KCFI 检查前缀，静态检查仍会报 WARN 并降为
+  `INCOMPLETE`，不能凭目标来源看起来可信就 PASS；仍需源码审查和真机/后续验证。
+- raw leaf 白名单只覆盖 `ksu_raw_call_orig_open`、`ksu_raw_call_orig_show`、
+  `ksu_raw_call_orig_syscall`；业务函数不得整体加 `__nocfi`，也不得用前缀或通配符放行。
 - 检查器验证的是 CFI 兼容性，不是模块全部业务逻辑正确性；通过不代表没有其他运行时问题。
 - 资源来自对应 DDK 的预构建内核；如果发布 KMI 镜像或内核配置变化，必须重新生成对应
   `tools/cfi-data/<KMI>/`。
