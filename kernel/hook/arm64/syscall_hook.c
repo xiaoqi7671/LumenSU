@@ -38,7 +38,14 @@ static int ksu_detach_incomplete;
 typedef int (*ksu_kernel_text_fn)(unsigned long addr);
 static ksu_kernel_text_fn ksu_kernel_text_address;
 
-static int __nocfi ksu_gate_validate_kernel_handler(unsigned long addr)
+/* Raw kernel-text helper is the only CFI-exempt leaf here; it never calls
+ * back into module code. */
+static int __nocfi ksu_raw_call_kernel_text_address(unsigned long addr)
+{
+    return ksu_kernel_text_address(addr);
+}
+
+static int ksu_gate_validate_kernel_handler(unsigned long addr)
 {
     unsigned long sym;
 
@@ -53,7 +60,7 @@ static int __nocfi ksu_gate_validate_kernel_handler(unsigned long addr)
         pr_err("syscall_hook: kernel_text_address unresolved; refusing to fallback to 0x%lx\n", addr);
         return -ENOSYS;
     }
-    if (!ksu_kernel_text_address(addr)) {
+    if (!ksu_raw_call_kernel_text_address(addr)) {
         pr_err("syscall_hook: original handler 0x%lx is not kernel text; refusing fallback\n", addr);
         return -EINVAL;
     }
@@ -262,7 +269,7 @@ static int __init ksu_find_ni_syscall_slots(int *out_slots, int max_slots)
 
 /* Unified dispatcher: reads original NR from regs[8], dispatches to handler.
  * Only entered through an OPEN permanent syscall Gate. */
-static long __nocfi ksu_syscall_dispatcher_inner(const struct pt_regs *regs)
+static long ksu_syscall_dispatcher_inner(const struct pt_regs *regs)
 {
     int orig_nr;
 
@@ -284,7 +291,7 @@ static long __nocfi ksu_syscall_dispatcher_inner(const struct pt_regs *regs)
     return -ENOSYS;
 }
 
-static long __nocfi ksu_syscall_dispatcher(const struct pt_regs *regs)
+static long ksu_syscall_dispatcher(const struct pt_regs *regs)
 {
     return ksu_syscall_dispatcher_inner(regs);
 }

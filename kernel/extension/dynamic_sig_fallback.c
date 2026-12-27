@@ -5,10 +5,9 @@
  * track_throne() only crowns KSU_PACKAGE_NAME. This file supplies the
  * second chance: re-scan /data/app and crown *any* APK signed with the
  * canonical built-in KernelSU signature, regardless of its package name.
- * It is reached through the ksu_sig_fallback static key (see
- * dynamic_sig_fallback.h) rather than a weak symbol, so the call site is
- * an indirect branch with a real default target and an uninstalled
- * fallback can never deref NULL.
+ * It is called through the statically compiled ksu_sig_fallback_run()
+ * entry point (see dynamic_sig_fallback.h), guarded by an enabled flag;
+ * there is no function pointer or static key.
  *
  * The scanner is deliberately self-contained: its own dir_context, its own
  * path list, and it caches nothing. It is an independent pass over
@@ -210,48 +209,33 @@ static bool fb_crown_by_signature(struct list_head *uid_data)
     return crowned;
 }
 
-DEFINE_STATIC_KEY_FALSE(ksu_sig_fallback_key);
+static bool ksu_sig_fallback_enabled;
 
-ksu_sig_fallback_fn ksu_sig_fallback_current;
-
-int ksu_sig_fallback_register(ksu_sig_fallback_fn fn)
+bool ksu_sig_fallback_run(struct list_head *uid_data)
 {
-    bool was_enabled;
-
-    if (!fn)
-        return -EINVAL;
-
-    was_enabled = READ_ONCE(ksu_sig_fallback_current) != NULL;
-    if (was_enabled && READ_ONCE(ksu_sig_fallback_current) == fn)
-        return 0;
-
-    if (was_enabled)
-        static_branch_disable(&ksu_sig_fallback_key);
-
-    WRITE_ONCE(ksu_sig_fallback_current, fn);
-    static_branch_enable(&ksu_sig_fallback_key);
-    pr_info("sig_fallback: registered %px\n", (void *)fn);
-    return 0;
+    if (!READ_ONCE(ksu_sig_fallback_enabled))
+        return false;
+    return fb_crown_by_signature(uid_data);
 }
 
 void ksu_sig_fallback_unregister(void)
 {
-    if (!READ_ONCE(ksu_sig_fallback_current))
+    if (!READ_ONCE(ksu_sig_fallback_enabled))
         return;
 
-    static_branch_disable(&ksu_sig_fallback_key);
-    WRITE_ONCE(ksu_sig_fallback_current, NULL);
+    WRITE_ONCE(ksu_sig_fallback_enabled, false);
     pr_info("sig_fallback: unregistered, fallback disabled\n");
 }
 
 bool ksu_sig_fallback_registered(void)
 {
-    return READ_ONCE(ksu_sig_fallback_current) != NULL;
+    return READ_ONCE(ksu_sig_fallback_enabled);
 }
 
 void __init ksu_sig_fallback_init(void)
 {
-    ksu_sig_fallback_register(fb_crown_by_signature);
+    WRITE_ONCE(ksu_sig_fallback_enabled, true);
+    pr_info("sig_fallback: registered\n");
 }
 
 void __exit ksu_sig_fallback_exit(void)

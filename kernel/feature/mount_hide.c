@@ -369,19 +369,31 @@ static bool ksu_should_hide_mount_for_current(void)
  * do the scan on the full retry. On a nonzero return (SEQ_SKIP / error) the seq layer
  * discards the bytes itself, so we pass the code through unchanged.
  *
- * Called through the seq iterator's function pointer and calling the original through
- * a raw pointer -> __nocfi.
+ * Called through the seq iterator's function pointer; only the original
+ * kernel show/open pointers are invoked via the raw CFI-exempt leaves below.
  */
-static int __nocfi ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn orig)
+/* Raw kernel show/open calls are the only CFI-exempt leaves; they never call
+ * back into module code. */
+static int __nocfi ksu_raw_call_orig_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn orig)
+{
+    return orig(m, mnt);
+}
+
+static int __nocfi ksu_raw_call_orig_open(struct inode *inode, struct file *file, ksu_proc_open_fn orig)
+{
+    return orig(inode, file);
+}
+
+static int ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn orig)
 {
     size_t start;
     int ret;
 
     if (!m)
-        return orig(m, mnt);
+        return ksu_raw_call_orig_show(m, mnt, orig);
 
     start = m->count;
-    ret = orig(m, mnt);
+    ret = ksu_raw_call_orig_show(m, mnt, orig);
     if (ret)
         return ret; /* SEQ_SKIP / error: seq layer handles the bytes */
     if (seq_has_overflowed(m))
@@ -396,22 +408,22 @@ static int __nocfi ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu
     return 0;
 }
 
-static int __nocfi ksu_show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)
+static int ksu_show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)
 {
     return ksu_filter_show(m, mnt, ksu_mount_files[0].orig_show);
 }
 
-static int __nocfi ksu_show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
+static int ksu_show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
 {
     return ksu_filter_show(m, mnt, ksu_mount_files[1].orig_show);
 }
 
-static int __nocfi ksu_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
+static int ksu_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
 {
     return ksu_filter_show(m, mnt, ksu_mount_files[2].orig_show);
 }
 
-static bool __nocfi ksu_install_show_gate(struct file *file, struct ksu_mount_file_hooks *hooks)
+static bool ksu_install_show_gate(struct file *file, struct ksu_mount_file_hooks *hooks)
 {
     struct seq_file *m = file->private_data;
     struct ksu_proc_mounts *p;
@@ -439,14 +451,14 @@ static bool __nocfi ksu_install_show_gate(struct file *file, struct ksu_mount_fi
     return true;
 }
 
-static int __nocfi ksu_open_filtered(struct inode *inode, struct file *file,
-                                     struct ksu_mount_file_hooks *hooks)
+static int ksu_open_filtered(struct inode *inode, struct file *file,
+                             struct ksu_mount_file_hooks *hooks)
 {
     int ret;
 
     if (!hooks->orig_open)
         return -EIO;
-    ret = hooks->orig_open(inode, file);
+    ret = ksu_raw_call_orig_open(inode, file, hooks->orig_open);
     /*
      * accepting is cleared at the start of quiesce.  A race that already read
      * true installs the permanent Show Gate; if that Gate is closed it falls
@@ -458,17 +470,17 @@ static int __nocfi ksu_open_filtered(struct inode *inode, struct file *file,
     return ret;
 }
 
-static int __nocfi ksu_mounts_open(struct inode *inode, struct file *file)
+static int ksu_mounts_open(struct inode *inode, struct file *file)
 {
     return ksu_open_filtered(inode, file, &ksu_mount_files[0]);
 }
 
-static int __nocfi ksu_mountinfo_open(struct inode *inode, struct file *file)
+static int ksu_mountinfo_open(struct inode *inode, struct file *file)
 {
     return ksu_open_filtered(inode, file, &ksu_mount_files[1]);
 }
 
-static int __nocfi ksu_mountstats_open(struct inode *inode, struct file *file)
+static int ksu_mountstats_open(struct inode *inode, struct file *file)
 {
     return ksu_open_filtered(inode, file, &ksu_mount_files[2]);
 }

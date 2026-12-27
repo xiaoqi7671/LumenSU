@@ -48,18 +48,23 @@ static int ksu_handle_init_mark_tracker(const char __user **filename_user)
     return 0;
 }
 
-long __nocfi ksu_hook_newfstatat(int orig_nr, const struct pt_regs *regs)
+static long __nocfi ksu_raw_call_orig_syscall(int orig_nr, const struct pt_regs *regs)
+{
+    return ksu_syscall_table[orig_nr](regs);
+}
+
+long ksu_hook_newfstatat(int orig_nr, const struct pt_regs *regs)
 {
     if (!ksu_su_compat_enabled)
-        return ksu_syscall_table[orig_nr](regs);
+        return ksu_raw_call_orig_syscall(orig_nr, regs);
 
     return ksu_handle_stat_sucompat(orig_nr, (struct pt_regs *)regs);
 }
 
-long __nocfi ksu_hook_faccessat(int orig_nr, const struct pt_regs *regs)
+long ksu_hook_faccessat(int orig_nr, const struct pt_regs *regs)
 {
     if (!ksu_su_compat_enabled)
-        return ksu_syscall_table[orig_nr](regs);
+        return ksu_raw_call_orig_syscall(orig_nr, regs);
 
     return ksu_handle_faccessat_sucompat(orig_nr, (struct pt_regs *)regs);
 }
@@ -71,7 +76,7 @@ void ksu_stop_ksud_execve_hook()
     static_branch_disable(&ksud_execve_key);
 }
 
-static long __nocfi ksu_hook_execve_common(int orig_nr, const struct pt_regs *regs, bool execveat)
+static long ksu_hook_execve_common(int orig_nr, const struct pt_regs *regs, bool execveat)
 {
     const char __user **filename_user =
         execveat ? (const char __user **)&PT_REGS_PARM2(regs) : (const char __user **)&PT_REGS_SYSCALL_PARM1(regs);
@@ -115,25 +120,25 @@ static long __nocfi ksu_hook_execve_common(int orig_nr, const struct pt_regs *re
         return ret;
     }
 
-    ret = ksu_syscall_table[orig_nr](regs);
+    ret = ksu_raw_call_orig_syscall(orig_nr, regs);
     ksu_sulog_emit_pending(pending_root_execve, ret, GFP_KERNEL);
     return ret;
 }
 
-long __nocfi ksu_hook_execve(int orig_nr, const struct pt_regs *regs)
+long ksu_hook_execve(int orig_nr, const struct pt_regs *regs)
 {
     return ksu_hook_execve_common(orig_nr, regs, false);
 }
 
-long __nocfi ksu_hook_execveat(int orig_nr, const struct pt_regs *regs)
+long ksu_hook_execveat(int orig_nr, const struct pt_regs *regs)
 {
     return ksu_hook_execve_common(orig_nr, regs, true);
 }
 
-long __nocfi ksu_hook_setresuid(int orig_nr, const struct pt_regs *regs)
+long ksu_hook_setresuid(int orig_nr, const struct pt_regs *regs)
 {
     uid_t old_uid = current_uid().val;
-    long ret = ksu_syscall_table[orig_nr](regs);
+    long ret = ksu_raw_call_orig_syscall(orig_nr, regs);
 
     if (ret < 0)
         return ret;
