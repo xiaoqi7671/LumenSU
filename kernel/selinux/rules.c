@@ -246,22 +246,31 @@ static int sepol_require_not_all(const char *value, const char *name)
 
 static int sepol_expected_argc(u32 cmd)
 {
-    if (cmd == KSU_SEPOLICY_CMD_NORMAL_PERM) {
-        return 4;
-    } else if (cmd == KSU_SEPOLICY_CMD_XPERM) {
-        return 5;
-    } else if (cmd == KSU_SEPOLICY_CMD_TYPE_STATE) {
-        return 1;
-    } else if (cmd == KSU_SEPOLICY_CMD_TYPE || cmd == KSU_SEPOLICY_CMD_TYPE_ATTR) {
-        return 2;
-    } else if (cmd == KSU_SEPOLICY_CMD_ATTR) {
-        return 1;
-    } else if (cmd == KSU_SEPOLICY_CMD_TYPE_TRANSITION) {
-        return 5;
-    } else if (cmd == KSU_SEPOLICY_CMD_TYPE_CHANGE) {
-        return 4;
-    } else if (cmd == KSU_SEPOLICY_CMD_GENFSCON) {
-        return 3;
+    if (cmd <= KSU_SEPOLICY_CMD_TYPE_STATE) {
+        if (cmd == KSU_SEPOLICY_CMD_NORMAL_PERM) {
+            return 4;
+        } else if (cmd == KSU_SEPOLICY_CMD_XPERM) {
+            return 5;
+        } else if (cmd == KSU_SEPOLICY_CMD_TYPE_STATE) {
+            return 1;
+        }
+        return -EINVAL;
+    } else if (cmd <= KSU_SEPOLICY_CMD_ATTR) {
+        if (cmd == KSU_SEPOLICY_CMD_TYPE || cmd == KSU_SEPOLICY_CMD_TYPE_ATTR) {
+            return 2;
+        } else if (cmd == KSU_SEPOLICY_CMD_ATTR) {
+            return 1;
+        }
+        return -EINVAL;
+    } else if (cmd <= KSU_SEPOLICY_CMD_GENFSCON) {
+        if (cmd == KSU_SEPOLICY_CMD_TYPE_TRANSITION) {
+            return 5;
+        } else if (cmd == KSU_SEPOLICY_CMD_TYPE_CHANGE) {
+            return 4;
+        } else if (cmd == KSU_SEPOLICY_CMD_GENFSCON) {
+            return 3;
+        }
+        return -EINVAL;
     }
 
     return -EINVAL;
@@ -271,156 +280,172 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
 {
     bool success = false;
     int ret;
+    u32 cmd = header->cmd;
 
-    if (header->cmd == KSU_SEPOLICY_CMD_NORMAL_PERM) {
-        if (header->subcmd == KSU_SEPOLICY_SUBCMD_NORMAL_PERM_ALLOW) {
-            success = ksu_allow(db, args[0], args[1], args[2], args[3]);
-        } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_NORMAL_PERM_DENY) {
-            success = ksu_deny(db, args[0], args[1], args[2], args[3]);
-        } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_NORMAL_PERM_AUDITALLOW) {
-            success = ksu_auditallow(db, args[0], args[1], args[2], args[3]);
-        } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_NORMAL_PERM_DONTAUDIT) {
-            success = ksu_dontaudit(db, args[0], args[1], args[2], args[3]);
-        } else {
-            pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
-        }
-        return success ? 0 : -EINVAL;
-    } else if (header->cmd == KSU_SEPOLICY_CMD_XPERM) {
-        ret = sepol_require_not_all(args[3], "operation");
-        if (ret < 0) {
-            return ret;
-        }
-        ret = sepol_require_not_all(args[4], "perm_set");
-        if (ret < 0) {
-            return ret;
-        }
+    if (cmd <= KSU_SEPOLICY_CMD_TYPE_STATE) {
+        if (cmd == KSU_SEPOLICY_CMD_NORMAL_PERM) {
+            if (header->subcmd <= KSU_SEPOLICY_SUBCMD_NORMAL_PERM_DENY) {
+                if (header->subcmd == KSU_SEPOLICY_SUBCMD_NORMAL_PERM_ALLOW) {
+                    success = ksu_allow(db, args[0], args[1], args[2], args[3]);
+                } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_NORMAL_PERM_DENY) {
+                    success = ksu_deny(db, args[0], args[1], args[2], args[3]);
+                } else {
+                    pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
+                }
+            } else {
+                if (header->subcmd == KSU_SEPOLICY_SUBCMD_NORMAL_PERM_AUDITALLOW) {
+                    success = ksu_auditallow(db, args[0], args[1], args[2], args[3]);
+                } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_NORMAL_PERM_DONTAUDIT) {
+                    success = ksu_dontaudit(db, args[0], args[1], args[2], args[3]);
+                } else {
+                    pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
+                }
+            }
+            return success ? 0 : -EINVAL;
+        } else if (cmd == KSU_SEPOLICY_CMD_XPERM) {
+            ret = sepol_require_not_all(args[3], "operation");
+            if (ret < 0) {
+                return ret;
+            }
+            ret = sepol_require_not_all(args[4], "perm_set");
+            if (ret < 0) {
+                return ret;
+            }
 
-        if (header->subcmd == KSU_SEPOLICY_SUBCMD_XPERM_ALLOW) {
-            success = ksu_allowxperm(db, args[0], args[1], args[2], args[4]);
-        } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_XPERM_AUDITALLOW) {
-            success = ksu_auditallowxperm(db, args[0], args[1], args[2], args[4]);
-        } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_XPERM_DONTAUDIT) {
-            success = ksu_dontauditxperm(db, args[0], args[1], args[2], args[4]);
-        } else {
-            pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
-        }
-        return success ? 0 : -EINVAL;
-    } else if (header->cmd == KSU_SEPOLICY_CMD_TYPE_STATE) {
-        ret = sepol_require_not_all(args[0], "type");
-        if (ret < 0) {
-            return ret;
-        }
+            if (header->subcmd == KSU_SEPOLICY_SUBCMD_XPERM_ALLOW) {
+                success = ksu_allowxperm(db, args[0], args[1], args[2], args[4]);
+            } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_XPERM_AUDITALLOW) {
+                success = ksu_auditallowxperm(db, args[0], args[1], args[2], args[4]);
+            } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_XPERM_DONTAUDIT) {
+                success = ksu_dontauditxperm(db, args[0], args[1], args[2], args[4]);
+            } else {
+                pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
+            }
+            return success ? 0 : -EINVAL;
+        } else if (cmd == KSU_SEPOLICY_CMD_TYPE_STATE) {
+            ret = sepol_require_not_all(args[0], "type");
+            if (ret < 0) {
+                return ret;
+            }
 
-        if (header->subcmd == KSU_SEPOLICY_SUBCMD_TYPE_STATE_PERMISSIVE) {
-            success = ksu_permissive(db, args[0]);
-        } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_TYPE_STATE_ENFORCE) {
-            success = ksu_enforce(db, args[0]);
-        } else {
-            pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
+            if (header->subcmd == KSU_SEPOLICY_SUBCMD_TYPE_STATE_PERMISSIVE) {
+                success = ksu_permissive(db, args[0]);
+            } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_TYPE_STATE_ENFORCE) {
+                success = ksu_enforce(db, args[0]);
+            } else {
+                pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
+            }
+            return success ? 0 : -EINVAL;
         }
-        return success ? 0 : -EINVAL;
-    } else if (header->cmd == KSU_SEPOLICY_CMD_TYPE || header->cmd == KSU_SEPOLICY_CMD_TYPE_ATTR) {
-        ret = sepol_require_not_all(args[0], "type");
-        if (ret < 0) {
-            return ret;
-        }
-        ret = sepol_require_not_all(args[1], "attribute");
-        if (ret < 0) {
-            return ret;
-        }
+        goto unknown_cmd;
+    } else if (cmd <= KSU_SEPOLICY_CMD_ATTR) {
+        if (cmd == KSU_SEPOLICY_CMD_TYPE || cmd == KSU_SEPOLICY_CMD_TYPE_ATTR) {
+            ret = sepol_require_not_all(args[0], "type");
+            if (ret < 0) {
+                return ret;
+            }
+            ret = sepol_require_not_all(args[1], "attribute");
+            if (ret < 0) {
+                return ret;
+            }
 
-        if (header->cmd == KSU_SEPOLICY_CMD_TYPE) {
-            success = ksu_type(db, args[0], args[1]);
-        } else {
-            success = ksu_typeattribute(db, args[0], args[1]);
-        }
-        if (!success) {
-            pr_err("sepol: %d failed.\n", header->cmd);
-            return -EINVAL;
-        }
-        return 0;
-    } else if (header->cmd == KSU_SEPOLICY_CMD_ATTR) {
-        ret = sepol_require_not_all(args[0], "attribute");
-        if (ret < 0) {
-            return ret;
-        }
+            if (cmd == KSU_SEPOLICY_CMD_TYPE) {
+                success = ksu_type(db, args[0], args[1]);
+            } else {
+                success = ksu_typeattribute(db, args[0], args[1]);
+            }
+            if (!success) {
+                pr_err("sepol: %d failed.\n", header->cmd);
+                return -EINVAL;
+            }
+            return 0;
+        } else if (cmd == KSU_SEPOLICY_CMD_ATTR) {
+            ret = sepol_require_not_all(args[0], "attribute");
+            if (ret < 0) {
+                return ret;
+            }
 
-        if (!ksu_attribute(db, args[0])) {
-            pr_err("sepol: %d failed.\n", header->cmd);
-            return -EINVAL;
+            if (!ksu_attribute(db, args[0])) {
+                pr_err("sepol: %d failed.\n", header->cmd);
+                return -EINVAL;
+            }
+            return 0;
         }
-        return 0;
-    } else if (header->cmd == KSU_SEPOLICY_CMD_TYPE_TRANSITION) {
-        const char *object = ALL;
+        goto unknown_cmd;
+    } else if (cmd <= KSU_SEPOLICY_CMD_GENFSCON) {
+        if (cmd == KSU_SEPOLICY_CMD_TYPE_TRANSITION) {
+            const char *object = ALL;
 
-        ret = sepol_require_not_all(args[0], "src");
-        if (ret < 0) {
-            return ret;
-        }
-        ret = sepol_require_not_all(args[1], "tgt");
-        if (ret < 0) {
-            return ret;
-        }
-        ret = sepol_require_not_all(args[2], "cls");
-        if (ret < 0) {
-            return ret;
-        }
-        ret = sepol_require_not_all(args[3], "default_type");
-        if (ret < 0) {
-            return ret;
-        }
+            ret = sepol_require_not_all(args[0], "src");
+            if (ret < 0) {
+                return ret;
+            }
+            ret = sepol_require_not_all(args[1], "tgt");
+            if (ret < 0) {
+                return ret;
+            }
+            ret = sepol_require_not_all(args[2], "cls");
+            if (ret < 0) {
+                return ret;
+            }
+            ret = sepol_require_not_all(args[3], "default_type");
+            if (ret < 0) {
+                return ret;
+            }
 
-        object = args[4];
+            object = args[4];
 
-        success = ksu_type_transition(db, args[0], args[1], args[2], args[3], object);
-        return success ? 0 : -EINVAL;
-    } else if (header->cmd == KSU_SEPOLICY_CMD_TYPE_CHANGE) {
-        ret = sepol_require_not_all(args[0], "src");
-        if (ret < 0) {
-            return ret;
-        }
-        ret = sepol_require_not_all(args[1], "tgt");
-        if (ret < 0) {
-            return ret;
-        }
-        ret = sepol_require_not_all(args[2], "cls");
-        if (ret < 0) {
-            return ret;
-        }
-        ret = sepol_require_not_all(args[3], "default_type");
-        if (ret < 0) {
-            return ret;
-        }
+            success = ksu_type_transition(db, args[0], args[1], args[2], args[3], object);
+            return success ? 0 : -EINVAL;
+        } else if (cmd == KSU_SEPOLICY_CMD_TYPE_CHANGE) {
+            ret = sepol_require_not_all(args[0], "src");
+            if (ret < 0) {
+                return ret;
+            }
+            ret = sepol_require_not_all(args[1], "tgt");
+            if (ret < 0) {
+                return ret;
+            }
+            ret = sepol_require_not_all(args[2], "cls");
+            if (ret < 0) {
+                return ret;
+            }
+            ret = sepol_require_not_all(args[3], "default_type");
+            if (ret < 0) {
+                return ret;
+            }
 
-        if (header->subcmd == KSU_SEPOLICY_SUBCMD_TYPE_CHANGE_CHANGE) {
-            success = ksu_type_change(db, args[0], args[1], args[2], args[3]);
-        } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_TYPE_CHANGE_MEMBER) {
-            success = ksu_type_member(db, args[0], args[1], args[2], args[3]);
-        } else {
-            pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
-        }
-        return success ? 0 : -EINVAL;
-    } else if (header->cmd == KSU_SEPOLICY_CMD_GENFSCON) {
-        ret = sepol_require_not_all(args[0], "name");
-        if (ret < 0) {
-            return ret;
-        }
-        ret = sepol_require_not_all(args[1], "path");
-        if (ret < 0) {
-            return ret;
-        }
-        ret = sepol_require_not_all(args[2], "context");
-        if (ret < 0) {
-            return ret;
-        }
+            if (header->subcmd == KSU_SEPOLICY_SUBCMD_TYPE_CHANGE_CHANGE) {
+                success = ksu_type_change(db, args[0], args[1], args[2], args[3]);
+            } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_TYPE_CHANGE_MEMBER) {
+                success = ksu_type_member(db, args[0], args[1], args[2], args[3]);
+            } else {
+                pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
+            }
+            return success ? 0 : -EINVAL;
+        } else if (cmd == KSU_SEPOLICY_CMD_GENFSCON) {
+            ret = sepol_require_not_all(args[0], "name");
+            if (ret < 0) {
+                return ret;
+            }
+            ret = sepol_require_not_all(args[1], "path");
+            if (ret < 0) {
+                return ret;
+            }
+            ret = sepol_require_not_all(args[2], "context");
+            if (ret < 0) {
+                return ret;
+            }
 
-        if (!ksu_genfscon(db, args[0], args[1], args[2])) {
-            pr_err("sepol: %d failed.\n", header->cmd);
-            return -EINVAL;
+            if (!ksu_genfscon(db, args[0], args[1], args[2])) {
+                pr_err("sepol: %d failed.\n", header->cmd);
+                return -EINVAL;
+            }
+            return 0;
         }
-        return 0;
     }
 
+unknown_cmd:
     pr_err("sepol: unknown cmd: %d\n", header->cmd);
     return -EINVAL;
 }

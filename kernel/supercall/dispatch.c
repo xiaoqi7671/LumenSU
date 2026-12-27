@@ -128,42 +128,48 @@ static int do_report_event(void __user *arg)
         return -EFAULT;
     }
 
-    if (cmd.event == EVENT_POST_FS_DATA) {
-        static bool post_fs_data_lock = false;
+    u32 event = cmd.event;
 
-        // Reset for emulated soft reboot
-        services_started = false;
-        if (!post_fs_data_lock) {
-            post_fs_data_lock = true;
-            if (ksu_late_loaded) {
-                pr_info("post-fs-data skipped (late load)\n");
-            } else {
-                pr_info("post-fs-data triggered\n");
-                on_post_fs_data();
+    if (event <= EVENT_BOOT_COMPLETED) {
+        if (event == EVENT_POST_FS_DATA) {
+            static bool post_fs_data_lock = false;
+
+            // Reset for emulated soft reboot
+            services_started = false;
+            if (!post_fs_data_lock) {
+                post_fs_data_lock = true;
+                if (ksu_late_loaded) {
+                    pr_info("post-fs-data skipped (late load)\n");
+                } else {
+                    pr_info("post-fs-data triggered\n");
+                    on_post_fs_data();
+                }
+            }
+        } else if (event == EVENT_BOOT_COMPLETED) {
+            static bool boot_complete_lock = false;
+            if (!boot_complete_lock) {
+                boot_complete_lock = true;
+                if (ksu_late_loaded) {
+                    pr_info("boot_complete skipped (late load)\n");
+                } else {
+                    pr_info("boot_complete triggered\n");
+                    on_boot_completed();
+                }
             }
         }
-    } else if (cmd.event == EVENT_BOOT_COMPLETED) {
-        static bool boot_complete_lock = false;
-        if (!boot_complete_lock) {
-            boot_complete_lock = true;
-            if (ksu_late_loaded) {
-                pr_info("boot_complete skipped (late load)\n");
-            } else {
-                pr_info("boot_complete triggered\n");
-                on_boot_completed();
+    } else {
+        if (event == EVENT_MODULE_MOUNTED) {
+            pr_info("module mounted!\n");
+            on_module_mounted();
+        } else if (event == EVENT_SERVICES) {
+            if (services_started) {
+                pr_info("services already started, skipping\n");
+                return 0;
             }
+            services_started = true;
+            pr_info("services triggered\n");
+            return 1;
         }
-    } else if (cmd.event == EVENT_MODULE_MOUNTED) {
-        pr_info("module mounted!\n");
-        on_module_mounted();
-    } else if (cmd.event == EVENT_SERVICES) {
-        if (services_started) {
-            pr_info("services already started, skipping\n");
-            return 0;
-        }
-        services_started = true;
-        pr_info("services triggered\n");
-        return 1;
     }
 
     return 0;
@@ -498,37 +504,49 @@ static int do_manage_mark(void __user *arg)
         return -EFAULT;
     }
 
-    if (cmd.operation == KSU_MARK_GET) {
-        // Get task mark status
-        ret = ksu_get_task_mark(cmd.pid);
-        if (ret < 0) {
-            pr_err("manage_mark: get failed for pid %d: %d\n", cmd.pid, ret);
-            return ret;
-        }
-        cmd.result = (u32)ret;
-    } else if (cmd.operation == KSU_MARK_MARK) {
-        if (cmd.pid == 0) {
-            ksu_mark_all_process();
-        } else {
-            ret = ksu_set_task_mark(cmd.pid, true);
+    u32 operation = cmd.operation;
+
+    if (operation <= KSU_MARK_MARK) {
+        if (operation == KSU_MARK_GET) {
+            // Get task mark status
+            ret = ksu_get_task_mark(cmd.pid);
             if (ret < 0) {
-                pr_err("manage_mark: set_mark failed for pid %d: %d\n", cmd.pid, ret);
+                pr_err("manage_mark: get failed for pid %d: %d\n", cmd.pid, ret);
                 return ret;
             }
-        }
-    } else if (cmd.operation == KSU_MARK_UNMARK) {
-        if (cmd.pid == 0) {
-            ksu_unmark_all_process();
-        } else {
-            ret = ksu_set_task_mark(cmd.pid, false);
-            if (ret < 0) {
-                pr_err("manage_mark: set_unmark failed for pid %d: %d\n", cmd.pid, ret);
-                return ret;
+            cmd.result = (u32)ret;
+        } else if (operation == KSU_MARK_MARK) {
+            if (cmd.pid == 0) {
+                ksu_mark_all_process();
+            } else {
+                ret = ksu_set_task_mark(cmd.pid, true);
+                if (ret < 0) {
+                    pr_err("manage_mark: set_mark failed for pid %d: %d\n", cmd.pid, ret);
+                    return ret;
+                }
             }
+        } else {
+            pr_err("manage_mark: invalid operation %u\n", cmd.operation);
+            return -EINVAL;
         }
-    } else if (cmd.operation == KSU_MARK_REFRESH) {
-        ksu_mark_running_process();
-        pr_info("manage_mark: refreshed running processes\n");
+    } else if (operation <= KSU_MARK_REFRESH) {
+        if (operation == KSU_MARK_UNMARK) {
+            if (cmd.pid == 0) {
+                ksu_unmark_all_process();
+            } else {
+                ret = ksu_set_task_mark(cmd.pid, false);
+                if (ret < 0) {
+                    pr_err("manage_mark: set_unmark failed for pid %d: %d\n", cmd.pid, ret);
+                    return ret;
+                }
+            }
+        } else if (operation == KSU_MARK_REFRESH) {
+            ksu_mark_running_process();
+            pr_info("manage_mark: refreshed running processes\n");
+        } else {
+            pr_err("manage_mark: invalid operation %u\n", cmd.operation);
+            return -EINVAL;
+        }
     } else {
         pr_err("manage_mark: invalid operation %u\n", cmd.operation);
         return -EINVAL;
