@@ -1,10 +1,10 @@
 #include <linux/rcupdate.h>
+#include <linux/atomic.h>
 #include <linux/limits.h>
 #include <linux/rculist.h>
 #include <linux/mutex.h>
 #include <linux/task_work.h>
 #include "core/lifecycle.h"
-#include "hook/permanent_gate.h"
 #include <linux/capability.h>
 #include <linux/compiler.h>
 #include <linux/fs.h>
@@ -40,7 +40,8 @@
 static struct root_profile default_root_profile;
 // This means that we will umount modules by default!
 static struct non_root_profile default_non_root_profile = { .umount_modules = true };
-static struct ksu_permanent_gate *ksu_allowlist_tw_gate;
+static atomic_t ksu_allowlist_tw_ever_queued = ATOMIC_INIT(0);
+static atomic_t ksu_allowlist_tw_pending = ATOMIC_INIT(0);
 static bool ksu_allowlist_subsystem_registered;
 
 static void __init init_default_profiles()
@@ -523,6 +524,7 @@ close_file:
 out:
     revert_creds(saved);
     kfree(_cb);
+    atomic_dec(&ksu_allowlist_tw_pending);
 }
 
 void ksu_persistent_allow_list()
@@ -543,13 +545,18 @@ void ksu_persistent_allow_list()
         pr_err("save_allow_list alloc cb err\b");
         goto put_task;
     }
-    if (!ksu_permanent_gate_code(ksu_allowlist_tw_gate)) {
-        pr_warn("save_allow_list: task_work gate not ready, skipping\n");
-        kfree(cb);
-        goto put_task;
-    }
-    cb->func = ksu_permanent_gate_code(ksu_allowlist_tw_gate);
+    cb->func = do_persistent_allow_list;
+    /*
+     * PID 1 task_work is deliberately kept: do_persistent_allow_list() uses
+     * the init task's fs/root/mount namespace for filp_open(), so moving it to
+     * a workqueue is not proven equivalent.  Mark its lifetime unproven:
+     * once queued, unload stays fail-closed because PID 1 may not have run the
+     * callback yet (or may have dequeued it before entering module text).
+     */
+    atomic_set(&ksu_allowlist_tw_ever_queued, 1);
+    atomic_inc(&ksu_allowlist_tw_pending);
     if (task_work_add(tsk, cb, TWA_RESUME)) {
+        atomic_dec(&ksu_allowlist_tw_pending);
         kfree(cb);
         pr_warn("save_allow_list add task_work failed\n");
     }
@@ -689,9 +696,12 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data
 
 static int ksu_allowlist_quiesce(void)
 {
-    if (!ksu_allowlist_tw_gate)
-        return 0;
-    return ksu_permanent_gate_close_and_drain(ksu_allowlist_tw_gate, 30000);
+    if (atomic_read(&ksu_allowlist_tw_ever_queued)) {
+        pr_emerg("allowlist: refusing quiesce: PID1 task_work was queued (pending=%d); its namespace-sensitive callback may still reference module text\n",
+                 atomic_read(&ksu_allowlist_tw_pending));
+        return -EOPNOTSUPP;
+    }
+    return 0;
 }
 
 void ksu_allowlist_exit(void);
@@ -716,12 +726,6 @@ void __init ksu_allowlist_init(void)
     }
 
     init_default_profiles();
-    if (!ksu_allowlist_tw_gate) {
-        ret = ksu_permanent_gate_wrap_callback((void *)do_persistent_allow_list, (void *)kfree,
-                                               &ksu_allowlist_tw_gate);
-        if (ret)
-            pr_err("allowlist: failed to create task_work gate: %d\n", ret);
-    }
 }
 
 void ksu_allowlist_exit(void)
