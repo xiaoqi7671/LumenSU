@@ -72,6 +72,115 @@ jobs:
           echo "version_code: $version_code"
           echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
 
+  build-manager:
+    needs: version
+    # Independent of all LKM/CFI jobs: starts as soon as the shared version job
+    # finishes, so manager compilation and unit tests are never blocked by a
+    # kernel-module build or CFI verdict.
+    environment: release-signing
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/30.0.16248370
+      VERSION_CODE: ${{ needs.version.outputs.version_code }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Restore fork shallow-history boundary
+        run: |
+          set -eux
+          boundary=a2bc43feb873c464fad372ef974b068ebad8574e
+          git cat-file -e "$boundary^{commit}"
+          echo "$boundary" > "$(git rev-parse --git-dir)/shallow"
+          commit_count="$(git rev-list --count HEAD)"
+          actual=$((40000 + commit_count + 996))
+          test "$actual" = "$VERSION_CODE"
+          echo "commit count: $commit_count"
+          echo "describe: $(git describe --tags --always)"
+          echo "versionCode: $actual"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK packages
+        run: |
+          set -eux
+          # Reuse the same GitHub-hosted SDK setup as the release build.
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+          fi
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --channel=3 --install \
+            "platforms;android-37.2" \
+            "build-tools;37.0.0" \
+            "ndk;30.0.16248370" \
+            "cmake;3.31.6" \
+            "cmake;4.1.2"
+
+      - name: Prepare signing config
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eux
+          test -n "$KEYSTORE_BASE64"
+          # Only the ephemeral GitHub-hosted checkout is modified; the repository
+          # copy of manager/gradle.properties is never committed or altered locally.
+          echo "$KEYSTORE_BASE64" | base64 -d > manager/key.jks
+          {
+            echo "KEYSTORE_FILE=key.jks"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+          } >> manager/gradle.properties
+
+      - name: Build manager release APK and run unit tests
+        working-directory: manager
+        run: |
+          set -euxo pipefail
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease :app:testDebugUnitTest --continue \
+            --no-daemon --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
+            --console=plain 2>&1 | tee ../manager-gradle.log
+
+      - name: Verify manager release APK
+        run: |
+          set -eux
+          apk="$(find manager/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+          test -n "$apk"
+          test -s "$apk"
+          ls -lh "$apk"
+          "$ANDROID_SDK_ROOT/build-tools/37.0.0/aapt2" dump badging "$apk" | head -n 5
+          "$ANDROID_SDK_ROOT/build-tools/37.0.0/apksigner" verify --verbose --print-certs "$apk"
+
+      - name: Upload manager APK, test reports and Gradle log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: manager-${{ github.run_number }}
+          path: |
+            manager-gradle.log
+            manager/app/build/outputs/apk/release/*.apk
+            manager/app/build/outputs/apk/release/output-metadata.json
+            manager/app/build/reports/tests/testDebugUnitTest/**
+            manager/app/build/test-results/testDebugUnitTest/**
+          if-no-files-found: warn
+          retention-days: 14
+
   build-lkm:
     needs: version
     runs-on: ubuntu-latest
