@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
+from capstone.arm64_const import ARM64_EXT_INVALID, ARM64_EXT_UXTW
 from elftools.elf.elffile import ELFFile
 
 
@@ -525,6 +526,67 @@ def _guard_dominates_branch(elf: ModuleElf, func_start: int, func_end: int,
     return True
 
 
+def _nearest_reg_write_is_32bit(elf: ModuleElf, func_start: int,
+                                before_idx: int, reg_base_name: str) -> bool:
+    """Prove the nearest write to reg_base_name before before_idx is a Wn write.
+
+    AArch64 32-bit destinations zero-extend into the full X register, whereas an
+    Xn destination does not. Scanning stops at the nearest physical-register
+    write, so later 64-bit definitions cannot be ignored.
+    """
+    insns = elf.insns
+    for k in range(before_idx - 1, -1, -1):
+        insn = insns[k]
+        if insn.address < func_start:
+            break
+        if reg_base_name not in written_gp_regs(insn):
+            continue
+        dest_indices = (0, 1) if insn.mnemonic in ("ldp", "ldnp") else (0,)
+        names = [
+            reg_name(insn, oi) for oi in dest_indices
+            if reg_base(reg_name(insn, oi)) == reg_base_name
+        ]
+        return bool(names) and all(name.startswith("w") for name in names)
+    return False
+
+
+def _jump_table_index_width_proven(elf: ModuleElf, func_start: int,
+                                   guard_cmp_idx: int, cmp_insn,
+                                   load_insn, memop, idx_reg: str) -> bool:
+    """Prove the compare operand and address index have equal numeric range.
+
+    Capstone 5.0.7 represents an explicit `[xBase, wIdx, uxtw]` as a W register
+    in mem.index with operand.ext=ARM64_EXT_UXTW. A plain `[xBase, xIdx]` has
+    mem.index as X register and ext=ARM64_EXT_INVALID. Unknown extension modes
+    are rejected.
+    """
+    cmp_name = reg_name(cmp_insn, 0)
+    idx_name = load_insn.reg_name(memop.mem.index) if (
+        memop is not None and memop.mem.index
+    ) else None
+    if not cmp_name or not idx_name:
+        return False
+    if reg_base(cmp_name) != idx_reg or reg_base(idx_name) != idx_reg:
+        return False
+    ext = getattr(memop, "ext", ARM64_EXT_INVALID)
+    cmp_is_w = cmp_name.startswith("w")
+    idx_is_w = idx_name.startswith("w")
+
+    if cmp_is_w:
+        if idx_is_w:
+            # Explicit UXTW supplies the 32-bit zero extension by itself.
+            return ext == ARM64_EXT_UXTW
+        # cmp Wn followed by a full 64-bit Xn index is only safe if the nearest
+        # definition of Xn was a 32-bit Wn destination (zero-extending write).
+        if ext != ARM64_EXT_INVALID:
+            return False
+        return _nearest_reg_write_is_32bit(elf, func_start, guard_cmp_idx, idx_reg)
+
+    # cmp Xn must pair with a full 64-bit Xn index and no sign/zero extension
+    # that would change the numeric value.
+    return not idx_is_w and ext == ARM64_EXT_INVALID
+
+
 def _jump_table_entry_count(elf: ModuleElf, func_start: int, func_end: int,
                             adr_idx: int, load_idx: int, branch_idx: int,
                             idx_reg: str | None):
@@ -532,8 +594,8 @@ def _jump_table_entry_count(elf: ModuleElf, func_start: int, func_end: int,
 
     Clang emits `cmp wIdx, #imm; b.hi default`, where `b.hi` exits the dispatch
     path to a default block after the final `br`. The guard must dominate that
-    `br`, and the index register used by the guard must not be overwritten
-    before the indexed table load.
+    `br`, the compare/index widths must match, and the index register used by
+    the guard must not be overwritten before the indexed table load.
     """
     if not idx_reg:
         return None
@@ -588,6 +650,15 @@ def _jump_table_entry_count(elf: ModuleElf, func_start: int, func_end: int,
     for k in range(guard_cmp_idx + 1, load_idx):
         if idx_reg in written_gp_regs(insns[k]):
             return None
+
+    load_insn = insns[load_idx]
+    memop = next((op for op in load_insn.operands if op.type == ARM64_OP_MEM), None)
+    if memop is None or not memop.mem.index or not memop.mem.base:
+        return None
+    if not _jump_table_index_width_proven(
+        elf, func_start, guard_cmp_idx, cmp_insn, load_insn, memop, idx_reg
+    ):
+        return None
 
     if not _guard_dominates_branch(elf, func_start, func_end, guard_cmp_addr, branch_idx):
         return None

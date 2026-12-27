@@ -829,17 +829,31 @@ class LegacySpillSlotTests(unittest.TestCase):
 
 
 class LocalJumpTableTests(unittest.TestCase):
-    # cmp w8,#3; b.hi 0x1030 (default ret); adrp x9(table reloc); add x9;
+    # cmp x8,#3; b.hi 0x1030 (default ret); adrp x9(table reloc); add x9;
     # adr x10,0x1020; ldrb w11,[x9,x8]; add x10,x10,x11,lsl#2; br x10;
     # 4 nops; ret
     SWITCH_HEX = (
-        "1f0d0071" + "68010054" + "09000090" + "29010091" +
+        "1f0d00f1" + "68010054" + "09000090" + "29010091" +
         "8a000010" + "2b696838" + "4a090b8b" + "40011fd6" +
         "1f2003d5" * 4 + "c0035fd6"
     )
+    # cmp w8 only checks the low 32 bits, while [x9,x8] uses full 64-bit x8.
+    CMP_W_FULL_X_HEX = SWITCH_HEX.replace("1f0d00f1", "1f0d0071", 1)
+    # Explicit UXTW makes the 32-bit compare and zero-extended index agree.
+    CMP_W_UXTW_HEX = CMP_W_FULL_X_HEX.replace("2b696838", "2b496838", 1)
+    # Preceding 32-bit write (sub w8, w8, #1) zero-extends x8 before comparison.
+    ZERO_EXT_SWITCH_HEX = "08050051" + CMP_W_FULL_X_HEX
+    # Unknown/sign extension mode must not be recognized.
+    SXTX_EXT_HEX = SWITCH_HEX.replace("2b696838", "2be96838", 1)
     # Same dispatch, but index x8 is overwritten after cmp and before the load.
     INDEX_OVERWRITE_HEX = (
         "1f0d0071" + "68010054" + "e803092a" + "09000090" + "29010091" +
+        "8a000010" + "2b696838" + "4a090b8b" + "40011fd6" +
+        "1f2003d5" * 4 + "c0035fd6"
+    )
+    # W/X alias: mov x8, x9 after cmp x8 overwrites the 64-bit index register.
+    ALIAS_X_WRITE_HEX = (
+        "1f0d00f1" + "68010054" + "e80309aa" + "09000090" + "29010091" +
         "8a000010" + "2b696838" + "4a090b8b" + "40011fd6" +
         "1f2003d5" * 4 + "c0035fd6"
     )
@@ -912,6 +926,35 @@ class LocalJumpTableTests(unittest.TestCase):
             reloc_addrs=(0x100C, 0x1010), br_addr=0x1020,
         )
         self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1038, idx))
+
+    def test_jump_table_cmp_w_with_full_x_index_rejected(self):
+        elf, idx = self._make_elf(hex_bytes=self.CMP_W_FULL_X_HEX)
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_cmp_w_with_uxtw_index_accepted(self):
+        elf, idx = self._make_elf(hex_bytes=self.CMP_W_UXTW_HEX)
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_cmp_x_with_full_x_index_accepted(self):
+        elf, idx = self._make_elf(hex_bytes=self.SWITCH_HEX)
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
+
+    def test_jump_table_cmp_w_with_zero_extended_producer_accepted(self):
+        elf, idx = self._make_elf(
+            hex_bytes=self.ZERO_EXT_SWITCH_HEX, func_start=0x0FFC,
+        )
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, 0x0FFC, 0x1034, idx))
+
+    def test_jump_table_alias_register_write_after_cmp_rejected(self):
+        elf, idx = self._make_elf(
+            hex_bytes=self.ALIAS_X_WRITE_HEX, func_end=0x1038,
+            reloc_addrs=(0x100C, 0x1010), br_addr=0x1020,
+        )
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1038, idx))
+
+    def test_jump_table_unrecognized_index_extension_rejected(self):
+        elf, idx = self._make_elf(hex_bytes=self.SXTX_EXT_HEX)
+        self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x1000, 0x1034, idx))
 
     def test_jump_table_unknown_indirect_predecessor_rejected(self):
         # An earlier br has unknown targets, so dominance cannot be proven.
