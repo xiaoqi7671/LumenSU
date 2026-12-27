@@ -883,6 +883,35 @@ class LocalJumpTableTests(unittest.TestCase):
     LDR_X_HEX = SWITCH_HEX.replace("2b696838", "2b7968f8", 1)   # ldr x11,[x9,x8,lsl#3]
     LDRSW_HEX = SWITCH_HEX.replace("2b696838", "2b79a8b8", 1)   # ldrsw x11,[x9,x8,lsl#2]
     LDR_W_SHIFT0_HEX = SWITCH_HEX.replace("2b696838", "2b6968b8", 1)  # ldr w11,[x9,x8]
+    # Signed load width/extension variants.
+    LDRSB_W_HEX = SWITCH_HEX.replace("2b696838", "2b69e838", 1)
+    LDRSB_X_HEX = SWITCH_HEX.replace("2b696838", "2b69a838", 1)
+    LDRSH_W_HEX = SWITCH_HEX.replace("2b696838", "2b79e878", 1)  # lsl #1
+    LDRSH_X_HEX = SWITCH_HEX.replace("2b696838", "2b79a878", 1)  # lsl #1
+    LDR_W_LOAD_HEX = SWITCH_HEX.replace("2b696838", "2b7968b8", 1)  # lsl #2
+    LDR_X_LOAD_HEX = SWITCH_HEX.replace("2b696838", "2b7968f8", 1)  # lsl #3
+    # ADD operand extension / width variants.
+    ADD_UXTW2 = "4a492b8b"   # add x10, x10, w11, uxtw #2
+    ADD_SXTW2 = "4ac92b8b"   # add x10, x10, w11, sxtw #2
+    ADD_UXTX2 = "4a692b8b"   # add x10, x10, x11, uxtx #2
+    ADD_SXTX2 = "4ae92b8b"   # add x10, x10, x11, sxtx #2
+    ADD_UXTB_HEX = SWITCH_HEX.replace("4a090b8b", "4a012b8b", 1)
+    ADD_W_DEST_HEX = SWITCH_HEX.replace("4a090b8b", "4a090b0b", 1)
+    ADD_LSL5_HEX = SWITCH_HEX.replace("4a090b8b", "4a1d0b8b", 1)
+    # Load result register w11 is overwritten before ADD reads x11.
+    LOAD_RESULT_OVERWRITE_HEX = (
+        "1f0d00f1" + "88010054" + "09000090" + "29010091" +
+        "8a000010" + "2b696838" + "eb030c2a" + "4a090b8b" +
+        "40011fd6" + "1f2003d5" * 4 + "c0035fd6"
+    )
+    BYTE_NEG1_TABLE = b"\x00\xff\x00\x00"
+    HALF_NEG1_TABLE = b"\x00\x00\xff\xff" + b"\x00\x00\x00\x00"
+    WORD_NEG1_TABLE = b"".join(v.to_bytes(4, "little", signed=True) for v in (0, -1, 0, 0))
+    QWORD_NEG1_TABLE = b"".join(v.to_bytes(8, "little", signed=True) for v in (0, -1, 0, 0))
+
+    @staticmethod
+    def _with_add(hex_bytes, add_hex):
+        return hex_bytes.replace("4a090b8b", add_hex, 1)
 
     def _make_elf(self, table_bytes=b"\x00\x01\x02\x03", hex_bytes=None,
                   func_start=0x1000, func_end=0x1034,
@@ -981,7 +1010,7 @@ class LocalJumpTableTests(unittest.TestCase):
         )
         self.assertFalse(cc.is_kcfi_local_jump_table(elf, 0x0ff8, 0x1034, idx))
 
-    def _assert_no_jump_table_info(self, elf, func_start, func_end):
+    def _jump_table_info_codes(self, elf, func_start, func_end):
         report = cc.Report("test", pathlib.Path("test.ko"))
         if not hasattr(elf, "symbols_by_name"):
             elf.symbols_by_name = {"__kcfi_typeid_test": []}
@@ -991,12 +1020,27 @@ class LocalJumpTableTests(unittest.TestCase):
         with mock.patch.object(cc, "validate_raw_leaf_specs", return_value=set()), \
              mock.patch.object(cc, "extract_kcfi_hash_before", return_value=(None, "unprotected")):
             cc.handle_kcfi(elf, {"cfi_enforced": True}, {}, report)
-        info_codes = [i.code for i in report.issues if i.level == "INFO"]
-        self.assertNotIn("kcfi_local_jump_table", info_codes)
+        return [i.code for i in report.issues if i.level == "INFO"]
+
+    def _assert_no_jump_table_info(self, elf, func_start, func_end):
+        self.assertNotIn(
+            "kcfi_local_jump_table",
+            self._jump_table_info_codes(elf, func_start, func_end),
+        )
+
+    def _assert_recognized_info(self, elf, func_start, func_end):
+        self.assertIn(
+            "kcfi_local_jump_table",
+            self._jump_table_info_codes(elf, func_start, func_end),
+        )
 
     def _assert_rejected_no_info(self, elf, func_start, func_end, idx):
         self.assertFalse(cc.is_kcfi_local_jump_table(elf, func_start, func_end, idx))
         self._assert_no_jump_table_info(elf, func_start, func_end)
+
+    def _assert_accepted_info(self, elf, func_start, func_end, idx):
+        self.assertTrue(cc.is_kcfi_local_jump_table(elf, func_start, func_end, idx))
+        self._assert_recognized_info(elf, func_start, func_end)
 
     def test_jump_table_zero_extend_not_cross_bl_rejected(self):
         elf, idx = self._make_elf(hex_bytes=self.ZERO_EXT_BL_HEX, func_start=0x0FF8)
@@ -1076,6 +1120,96 @@ class LocalJumpTableTests(unittest.TestCase):
         table = b"".join(v.to_bytes(4, "little") for v in (0, 1, 2, 3))
         elf, idx = self._make_elf(table_bytes=table, hex_bytes=self.LDR_W_SHIFT0_HEX)
         self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_ldrsb_w_vs_x_semantics(self):
+        # Entry -1: ldrsb x11 sign-extends to 64-bit (target base-4 = 0x101c);
+        # ldrsb w11 only sign-extends to 32-bit then zeroes x11[63:32], so the
+        # actual addend is +0xFFFFFFFF and the target is far outside.
+        elf, idx = self._make_elf(
+            table_bytes=self.BYTE_NEG1_TABLE, hex_bytes=self.LDRSB_X_HEX,
+        )
+        self._assert_accepted_info(elf, 0x1000, 0x1034, idx)
+        elf, idx = self._make_elf(
+            table_bytes=self.BYTE_NEG1_TABLE, hex_bytes=self.LDRSB_W_HEX,
+        )
+        self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_ldrsh_w_vs_x_semantics(self):
+        elf, idx = self._make_elf(
+            table_bytes=self.HALF_NEG1_TABLE, hex_bytes=self.LDRSH_X_HEX,
+        )
+        self._assert_accepted_info(elf, 0x1000, 0x1034, idx)
+        elf, idx = self._make_elf(
+            table_bytes=self.HALF_NEG1_TABLE, hex_bytes=self.LDRSH_W_HEX,
+        )
+        self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_ldrsw_x_sign_extends_negative_entry(self):
+        elf, idx = self._make_elf(
+            table_bytes=self.WORD_NEG1_TABLE, hex_bytes=self.LDRSW_HEX,
+        )
+        self._assert_accepted_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_add_uxtw_and_sxtw_semantics(self):
+        table = b"".join(v.to_bytes(4, "little") for v in (0, 1, 0, 0))
+        elf, idx = self._make_elf(
+            table_bytes=table, hex_bytes=self._with_add(self.LDR_W_LOAD_HEX, self.ADD_UXTW2),
+        )
+        self._assert_accepted_info(elf, 0x1000, 0x1034, idx)
+        # 0xFFFFFFFF as UXTW is +0xFFFFFFFF, but as SXTW is -1.
+        elf, idx = self._make_elf(
+            table_bytes=self.WORD_NEG1_TABLE,
+            hex_bytes=self._with_add(self.LDR_W_LOAD_HEX, self.ADD_SXTW2),
+        )
+        self._assert_accepted_info(elf, 0x1000, 0x1034, idx)
+        elf, idx = self._make_elf(
+            table_bytes=self.WORD_NEG1_TABLE,
+            hex_bytes=self._with_add(self.LDR_W_LOAD_HEX, self.ADD_UXTW2),
+        )
+        self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_add_uxtx_and_sxtx_semantics(self):
+        for add_hex in (self.ADD_UXTX2, self.ADD_SXTX2):
+            elf, idx = self._make_elf(
+                table_bytes=self.QWORD_NEG1_TABLE,
+                hex_bytes=self._with_add(self.LDR_X_LOAD_HEX, add_hex),
+            )
+            self._assert_accepted_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_mismatched_load_width_and_add_ext_rejected(self):
+        # ldrsb x11 -> -1 in X, then UXTW reads only low 32 bits (+0xFFFFFFFF):
+        # old code ignored ext and would have accepted target base-4.
+        elf, idx = self._make_elf(
+            table_bytes=self.BYTE_NEG1_TABLE,
+            hex_bytes=self._with_add(self.LDRSB_X_HEX, self.ADD_UXTW2),
+        )
+        self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
+        # ldrsb w11 (+0xFFFFFFFF in X) followed by SXTW recovers -1.
+        elf, idx = self._make_elf(
+            table_bytes=self.BYTE_NEG1_TABLE,
+            hex_bytes=self._with_add(self.LDRSB_W_HEX, self.ADD_SXTW2),
+        )
+        self._assert_accepted_info(elf, 0x1000, 0x1034, idx)
+        # 32-bit ADD destination cannot carry the 64-bit jump target.
+        elf, idx = self._make_elf(
+            table_bytes=b"\x00\x01\x02\x03", hex_bytes=self.ADD_W_DEST_HEX,
+        )
+        self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_unsupported_add_ext_or_shift_rejected(self):
+        for hex_bytes in (self.ADD_UXTB_HEX, self.ADD_LSL5_HEX):
+            elf, idx = self._make_elf(
+                table_bytes=b"\x00\x01\x02\x03", hex_bytes=hex_bytes,
+            )
+            self._assert_rejected_no_info(elf, 0x1000, 0x1034, idx)
+
+    def test_jump_table_load_result_alias_overwrite_rejected(self):
+        elf, idx = self._make_elf(
+            table_bytes=b"\x00\x01\x02\x03",
+            hex_bytes=self.LOAD_RESULT_OVERWRITE_HEX,
+            func_end=0x1038, br_addr=0x1020,
+        )
+        self._assert_rejected_no_info(elf, 0x1000, 0x1038, idx)
 
     def test_non_jump_table_br_not_recognized(self):
         insns = disasm("00011fd6", 0x1000)

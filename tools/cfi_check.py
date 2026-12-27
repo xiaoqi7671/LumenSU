@@ -38,7 +38,13 @@ from dataclasses import dataclass, field
 
 from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
-from capstone.arm64_const import ARM64_EXT_INVALID, ARM64_EXT_UXTW
+from capstone.arm64_const import (
+    ARM64_EXT_INVALID,
+    ARM64_EXT_SXTW,
+    ARM64_EXT_SXTX,
+    ARM64_EXT_UXTW,
+    ARM64_EXT_UXTX,
+)
 from elftools.elf.elffile import ELFFile
 
 
@@ -812,15 +818,18 @@ def _read_jump_table_bytes(elf: ModuleElf, rels, target_addr: int, size: int):
 
 
 def _jump_table_load_width_signed(load_insn):
-    """Return (access_width_bytes, signed) for the actual load mnemonic."""
+    """Return (access_width_bytes, signed) for the actual load form."""
     m = load_insn.mnemonic
+    dst = reg_name(load_insn, 0)
+    if not dst:
+        return None
     if m == "ldrsw":
-        return 4, True
+        # Only the 64-bit destination form exists; it sign-extends 32 -> 64.
+        return (4, True) if dst.startswith("x") else None
     if m == "ldr":
-        dst = reg_name(load_insn, 0)
-        if dst and dst.startswith("w"):
+        if dst.startswith("w"):
             return 4, False
-        if dst and dst.startswith("x"):
+        if dst.startswith("x"):
             return 8, False
         return None
     mapping = {
@@ -829,7 +838,128 @@ def _jump_table_load_width_signed(load_insn):
         "ldrsb": (1, True),
         "ldrsh": (2, True),
     }
-    return mapping.get(m)
+    entry = mapping.get(m)
+    if entry is None:
+        return None
+    if m in ("ldrb", "ldrh"):
+        # Unsigned byte/halfword loads write Wt and zero the upper 32 bits.
+        return entry if dst.startswith("w") else None
+    # Signed byte/halfword loads have both Wt and Xt forms.
+    return entry if dst.startswith(("w", "x")) else None
+
+
+def _jump_table_load_value(chunk: bytes, load_insn) -> int | None:
+    """Simulate the final 64-bit register value written by a jump-table load."""
+    m = load_insn.mnemonic
+    dst = reg_name(load_insn, 0)
+    if not dst:
+        return None
+    mask64 = (1 << 64) - 1
+    if m == "ldrsb":
+        raw = int.from_bytes(chunk, "little", signed=True)
+        if dst.startswith("w"):
+            # Sign-extend 8 -> 32 into Wt; the W write zeroes bits 63..32.
+            return raw & 0xFFFFFFFF
+        if dst.startswith("x"):
+            return raw & mask64
+        return None
+    if m == "ldrsh":
+        raw = int.from_bytes(chunk, "little", signed=True)
+        if dst.startswith("w"):
+            return raw & 0xFFFFFFFF
+        if dst.startswith("x"):
+            return raw & mask64
+        return None
+    if m == "ldrsw":
+        if not dst.startswith("x"):
+            return None
+        return int.from_bytes(chunk, "little", signed=True) & mask64
+    if m == "ldr":
+        if not dst.startswith(("w", "x")):
+            return None
+        return int.from_bytes(chunk, "little", signed=False) & mask64
+    if m in ("ldrb", "ldrh"):
+        if not dst.startswith("w"):
+            return None
+        return int.from_bytes(chunk, "little", signed=False) & mask64
+    return None
+
+
+def _jump_table_add_semantics(add_insn):
+    """Validate an ADD Xd, Xbase, X/Woff{, ext}{, LSL #n} operand.
+
+    Returns (off_base_reg, extension_mode, shift_amount), or None when the
+    encoding/operand combination is unsupported or inconsistent.
+    """
+    if len(add_insn.operands) < 3:
+        return None
+    dst = reg_name(add_insn, 0)
+    base = reg_name(add_insn, 1)
+    off = reg_name(add_insn, 2)
+    if not dst or not base or not off:
+        return None
+    if not dst.startswith("x") or not base.startswith("x"):
+        return None
+    off_base = reg_base(off)
+    base_base = reg_base(base)
+    dst_base = reg_base(dst)
+    if not off_base or not base_base or not dst_base:
+        return None
+    if off_base == base_base:
+        return None
+    off_op = add_insn.operands[2]
+    ext = getattr(off_op, "ext", ARM64_EXT_INVALID)
+    if ext == ARM64_EXT_INVALID:
+        # ADD (shifted register): 64-bit destination requires a full X source.
+        if not off.startswith("x"):
+            return None
+        mode = "full64"
+    elif ext == ARM64_EXT_UXTW:
+        if not off.startswith("w"):
+            return None
+        mode = "uxtw"
+    elif ext == ARM64_EXT_SXTW:
+        if not off.startswith("w"):
+            return None
+        mode = "sxtw"
+    elif ext == ARM64_EXT_UXTX:
+        if not off.startswith("x"):
+            return None
+        mode = "uxtx"
+    elif ext == ARM64_EXT_SXTX:
+        if not off.startswith("x"):
+            return None
+        mode = "sxtx"
+    else:
+        return None
+    shift = getattr(off_op, "shift", None)
+    if shift is None:
+        shift_amount = 0
+    else:
+        st, sv = shift.type, shift.value
+        if sv == 0 and st in (0, 1):
+            shift_amount = 0
+        elif st == 1 and 0 <= sv <= 4:
+            shift_amount = sv
+        else:
+            return None
+    return off_base, mode, shift_amount
+
+
+def _jump_table_add_operand_value(load_value: int, mode: str) -> int | None:
+    """Apply ADD extended/shifted operand register-width semantics."""
+    mask64 = (1 << 64) - 1
+    if mode in ("full64", "uxtx", "sxtx"):
+        # UXTX/SXTX from an X register are identity in 64-bit arithmetic.
+        return load_value & mask64
+    low32 = load_value & 0xFFFFFFFF
+    if mode == "uxtw":
+        return low32
+    if mode == "sxtw":
+        if low32 & 0x80000000:
+            return (low32 | 0xFFFFFFFF00000000) & mask64
+        return low32
+    return None
 
 
 def _jump_table_mem_index_shift(load_insn, memop):
@@ -957,20 +1087,20 @@ def is_kcfi_local_jump_table(elf: ModuleElf, func_start: int, func_end: int, idx
     width_info = _jump_table_load_width_signed(load_insn)
     if width_info is None:
         return False
-    width, signed = width_info
+    width, _signed = width_info
     mem_shift_amount = _jump_table_mem_index_shift(load_insn, memop)
     if mem_shift_amount is None:
         return False
-    if len(add_insn.operands) < 3:
+    add_semantics = _jump_table_add_semantics(add_insn)
+    if add_semantics is None:
         return False
-    shift = add_insn.operands[2].shift
-    if shift.value == 0:
-        shift_amount = 0
-    elif shift.type == 1 and shift.value <= 4:
-        shift_amount = shift.value
-    else:
+    add_off_base, add_mode, add_shift_amount = add_semantics
+    if add_off_base != off_reg:
         return False
-    scale = 1 << shift_amount
+    # The ADR base itself must be a 64-bit X register write.
+    adr_dst = reg_name(insns[adr_idx], 0)
+    if not adr_dst or not adr_dst.startswith("x"):
+        return False
 
     target_addr, _sym_name, rels = pair
     # Actual load address for index i is table + (i << mem_shift_amount);
@@ -980,13 +1110,20 @@ def is_kcfi_local_jump_table(elf: ModuleElf, func_start: int, func_end: int, idx
     if table is None or len(table) != read_size:
         return False
     insn_index = getattr(elf, "insn_index", None)
+    mask64 = (1 << 64) - 1
     for i in range(entry_count):
         offset = i << mem_shift_amount
         chunk = table[offset:offset + width]
         if len(chunk) != width:
             return False
-        value = int.from_bytes(chunk, "little", signed=signed)
-        target = adr_target + value * scale
+        load_value = _jump_table_load_value(chunk, load_insn)
+        if load_value is None:
+            return False
+        operand_value = _jump_table_add_operand_value(load_value, add_mode)
+        if operand_value is None:
+            return False
+        delta = (operand_value << add_shift_amount) & mask64
+        target = (adr_target + delta) & mask64
         if not (func_start <= target < func_end):
             return False
         if insn_index and target not in insn_index:
