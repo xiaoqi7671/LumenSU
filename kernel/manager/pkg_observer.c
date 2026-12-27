@@ -41,6 +41,7 @@ static bool ksu_observer_exiting;
 static unsigned int ksu_observer_retries;
 static atomic_t ksu_observer_tw_ever_queued = ATOMIC_INIT(0);
 static atomic_t ksu_observer_tw_pending = ATOMIC_INIT(0);
+static DEFINE_MUTEX(ksu_observer_tw_lock);
 static bool ksu_observer_group_created;
 static bool ksu_observer_subsystem_registered;
 
@@ -72,7 +73,7 @@ static void ksu_defer_track_throne(void)
 {
     struct callback_head *cb;
 
-    if ((current->flags & PF_KTHREAD) || READ_ONCE(ksu_observer_exiting))
+    if (current->flags & PF_KTHREAD)
         goto skipped;
 
     cb = kzalloc(sizeof(*cb), GFP_KERNEL);
@@ -83,14 +84,25 @@ static void ksu_defer_track_throne(void)
     /*
      * The rename task may be stopped or never return to userspace; once a
      * callback pointing at module text is queued, do not claim unload safety.
+     * Serialize publication with quiesce so either quiesce sees ever_queued
+     * or this path observes exiting and does not queue a new callback.
      */
-    atomic_set(&ksu_observer_tw_ever_queued, 1);
+    mutex_lock(&ksu_observer_tw_lock);
+    if (READ_ONCE(ksu_observer_exiting)) {
+        mutex_unlock(&ksu_observer_tw_lock);
+        kfree(cb);
+        goto skipped;
+    }
     atomic_inc(&ksu_observer_tw_pending);
-    if (!task_work_add(current, cb, TWA_RESUME))
-        return;
-
-    atomic_dec(&ksu_observer_tw_pending);
-    kfree(cb);
+    if (task_work_add(current, cb, TWA_RESUME)) {
+        atomic_dec(&ksu_observer_tw_pending);
+        mutex_unlock(&ksu_observer_tw_lock);
+        kfree(cb);
+        goto skipped;
+    }
+    atomic_set(&ksu_observer_tw_ever_queued, 1);
+    mutex_unlock(&ksu_observer_tw_lock);
+    return;
 skipped:
     pr_warn("defer track_throne failed, skipping scan\n");
 }
@@ -193,6 +205,7 @@ int ksu_observer_init(void)
     if (g) {
         fsnotify_destroy_group(g);
         g = NULL;
+        ksu_observer_group_created = false;
     }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
@@ -212,6 +225,7 @@ int ksu_observer_init(void)
         pr_err("observer init failed: watch %s: %d\n", g_watch.path, ret);
         fsnotify_destroy_group(g);
         g = NULL;
+        ksu_observer_group_created = false;
         goto fail;
     }
 
@@ -250,8 +264,16 @@ fail_unlock:
 
 static int ksu_observer_quiesce(void)
 {
+    bool group_created;
+    bool ever_queued;
+    int pending;
+    int retries;
+    bool had_failure;
+
     mutex_lock(&ksu_observer_lock);
+    mutex_lock(&ksu_observer_tw_lock);
     ksu_observer_exiting = true;
+    mutex_unlock(&ksu_observer_tw_lock);
     mutex_unlock(&ksu_observer_lock);
 
     cancel_delayed_work_sync(&ksu_observer_retry_work);
@@ -264,14 +286,33 @@ static int ksu_observer_quiesce(void)
      * every in-flight inode-event callback across all supported KMI, so keep
      * both fail-closed: refuse unload once either external pointer exists.
      */
-    if (ksu_observer_group_created || atomic_read(&ksu_observer_tw_ever_queued)) {
-        pr_emerg("observer: refusing quiesce: fsnotify group=%d task_work_queued=%d pending=%d; callbacks may still reference module text\n",
-                 ksu_observer_group_created,
-                 atomic_read(&ksu_observer_tw_ever_queued),
-                 atomic_read(&ksu_observer_tw_pending));
-        return -EOPNOTSUPP;
+    mutex_lock(&ksu_observer_lock);
+    mutex_lock(&ksu_observer_tw_lock);
+    group_created = ksu_observer_group_created;
+    ever_queued = atomic_read(&ksu_observer_tw_ever_queued);
+    pending = atomic_read(&ksu_observer_tw_pending);
+    if (!group_created && !ever_queued) {
+        mutex_unlock(&ksu_observer_tw_lock);
+        mutex_unlock(&ksu_observer_lock);
+        return 0;
     }
-    return 0;
+    /*
+     * A refused unload leaves the module resident, so restore live observer
+     * processing and its pending retry work instead of silently disabling the
+     * feature for the rest of this boot.
+     */
+    ksu_observer_exiting = false;
+    had_failure = ksu_observer_had_failure;
+    retries = (int)ksu_observer_retries;
+    mutex_unlock(&ksu_observer_tw_lock);
+    mutex_unlock(&ksu_observer_lock);
+
+    if (had_failure && retries < (int)KSU_OBSERVER_MAX_RETRIES)
+        schedule_delayed_work(&ksu_observer_retry_work, KSU_OBSERVER_RETRY_DELAY);
+
+    pr_emerg("observer: refusing quiesce: fsnotify group=%d task_work_queued=%d pending=%d; callbacks may still reference module text\n",
+             group_created, ever_queued, pending);
+    return -EOPNOTSUPP;
 }
 
 static const char *const ksu_observer_deps[] = { "throne_tracker" };

@@ -34,6 +34,7 @@ struct ksu_install_fd_tw {
 
 static atomic_t ksu_supercall_tw_ever_queued = ATOMIC_INIT(0);
 static atomic_t ksu_supercall_tw_pending = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(ksu_supercall_tw_lock);
 static bool ksu_supercall_accepting = true;
 static bool ksu_supercall_quiescing;
 static bool ksu_supercall_reboot_registered;
@@ -155,15 +156,11 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
     if (magic1 == KSU_INSTALL_MAGIC1 && magic2 == KSU_INSTALL_MAGIC2) {
         struct ksu_install_fd_tw *tw;
         unsigned long arg4 = (unsigned long)PT_REGS_SYSCALL_PARM4(real_regs);
+        unsigned long flags;
 
         tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
         if (!tw)
             return 0;
-
-        if (!READ_ONCE(ksu_supercall_accepting)) {
-            kfree(tw);
-            return 0;
-        }
 
         tw->outp = (int __user *)arg4;
         tw->cb.func = ksu_install_fd_tw_func;
@@ -172,15 +169,25 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
          * published, and count pending callbacks for diagnostics.  Quiesce
          * refuses unload once this flag is set because a task may not return
          * to userspace (or may already have dequeued the work before entering
-         * the callback), which no inflight counter can cover.
+         * the callback), which no inflight counter can cover.  Publication is
+         * serialized with quiesce so a failed task_work_add cannot leave a
+         * stale marker and quiesce cannot miss a successful publication.
          */
-        atomic_set(&ksu_supercall_tw_ever_queued, 1);
+        spin_lock_irqsave(&ksu_supercall_tw_lock, flags);
+        if (!READ_ONCE(ksu_supercall_accepting)) {
+            spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
+            kfree(tw);
+            return 0;
+        }
         atomic_inc(&ksu_supercall_tw_pending);
-
         if (task_work_add(current, &tw->cb, TWA_RESUME)) {
             atomic_dec(&ksu_supercall_tw_pending);
+            spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
             kfree(tw);
             pr_warn("install fd add task_work failed\n");
+        } else {
+            atomic_set(&ksu_supercall_tw_ever_queued, 1);
+            spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
         }
     }
 
@@ -194,19 +201,31 @@ static struct kprobe reboot_kp = {
 
 static int ksu_supercall_quiesce(void)
 {
-    WRITE_ONCE(ksu_supercall_accepting, false);
-    WRITE_ONCE(ksu_supercall_quiescing, true);
-    smp_mb();
+    unsigned long flags;
+    bool ever_queued;
 
+    spin_lock_irqsave(&ksu_supercall_tw_lock, flags);
+    ever_queued = atomic_read(&ksu_supercall_tw_ever_queued);
+    if (!ever_queued) {
+        WRITE_ONCE(ksu_supercall_accepting, false);
+        WRITE_ONCE(ksu_supercall_quiescing, true);
+    }
+    spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
+
+    if (ever_queued) {
+        int pending = atomic_read(&ksu_supercall_tw_pending);
+
+        /* Keep accepting/ioctl state untouched: the module stays resident. */
+        pr_emerg("supercall: refusing quiesce: install_fd task_work was queued (pending=%d); queued/dequeued callbacks may still reference module text\n",
+                 pending);
+        return -EOPNOTSUPP;
+    }
+
+    smp_mb();
     if (ksu_supercall_reboot_registered) {
         /* unregister_kprobe() synchronizes with any in-flight handler. */
         unregister_kprobe(&reboot_kp);
         ksu_supercall_reboot_registered = false;
-    }
-    if (atomic_read(&ksu_supercall_tw_ever_queued)) {
-        pr_emerg("supercall: refusing quiesce: install_fd task_work was queued (pending=%d); queued/dequeued callbacks may still reference module text\n",
-                 atomic_read(&ksu_supercall_tw_pending));
-        return -EOPNOTSUPP;
     }
     return 0;
 }
