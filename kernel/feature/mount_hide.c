@@ -383,7 +383,7 @@ static int ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn
     size_t start;
     int ret;
 
-    if (!m)
+    if (!m || !READ_ONCE(ksu_mount_hide_enabled))
         return ksu_raw_call_orig_show(m, mnt, orig);
 
     start = m->count;
@@ -451,11 +451,7 @@ static int ksu_open_filtered(struct inode *inode, struct file *file,
     if (!hooks->orig_open)
         return -EIO;
     ret = ksu_raw_call_orig_open(inode, file, hooks->orig_open);
-    /*
-     * accepting is cleared at the start of quiesce.  A race that already read
-     * true installs the permanent Show Gate; if that Gate is closed it falls
-     * back to orig_show by itself, so no module code is reached after unload.
-     */
+    /* accepting is cleared only on a successful unload quiesce. */
     if (!ret && READ_ONCE(ksu_mount_hide_accepting) &&
         ksu_should_hide_mount_for_current())
         ksu_install_show_filter(file, hooks);
@@ -612,16 +608,18 @@ static int mount_hide_feature_set(u64 value)
 
     pr_info("mount_hide: set to %d\n", enable);
     mutex_lock(&ksu_mount_hide_mutex);
-    ksu_mount_hide_enabled = enable;
     if (enable) {
         if (!ksu_mount_hide_running) {
             ret = ksu_mount_hide_enable();
             if (!ret)
                 ksu_mount_hide_running = true;
         }
+        if (!ret)
+            ksu_mount_hide_enabled = true;
     } else {
-        /* Keep permanent gates installed; enabled=false makes opens pass
+        /* Keep static callbacks installed; enabled=false makes opens pass
          * through and show filters inert without repeated text patching. */
+        ksu_mount_hide_enabled = false;
     }
     mutex_unlock(&ksu_mount_hide_mutex);
     return ret;
@@ -637,28 +635,48 @@ static const struct ksu_feature_handler mount_hide_handler = {
 /*
  * Quiesce cannot prove unload safety for static proc fops open/show callbacks:
  * a CPU may have fetched the old open slot before restore, and historical fds
- * keep p->show pointing at module text.  Unregister the feature entry first to
- * stop new enable/set operations, then fail closed if anything was published.
+ * keep p->show pointing at module text.  Refuse before changing live state if
+ * anything was published; only unregister the feature entry and stop accepting
+ * when no callback was ever published.
  */
 static int ksu_mount_hide_quiesce(void)
 {
     int ret;
 
     pr_info("mount_hide: quiesce\n");
+
+    /*
+     * Once callbacks were published this quiesce will always refuse.  Check
+     * first and leave accepting, the feature handler and live filtering
+     * untouched so a refused unload does not degrade the running boot.
+     */
+    mutex_lock(&ksu_mount_hide_mutex);
+    if (ksu_mount_hide_ever_published || ksu_mount_hide_running) {
+        mutex_unlock(&ksu_mount_hide_mutex);
+        pr_emerg("mount_hide: refusing quiesce: static open/show callbacks were published; pre-entry window and historical fds cannot be proven safe\n");
+        return -EOPNOTSUPP;
+    }
+    mutex_unlock(&ksu_mount_hide_mutex);
+
     ret = ksu_unregister_feature_handler(KSU_FEATURE_MOUNT_HIDE);
     if (ret && ret != -ENOENT) {
         pr_err("mount_hide: unregister feature handler failed: %d\n", ret);
         return ret;
     }
-    WRITE_ONCE(ksu_mount_hide_accepting, false);
-    smp_mb();
 
     mutex_lock(&ksu_mount_hide_mutex);
     if (ksu_mount_hide_ever_published || ksu_mount_hide_running) {
-        pr_emerg("mount_hide: refusing quiesce: static open/show callbacks were published; pre-entry window and historical fds cannot be proven safe\n");
+        /*
+         * A feature set raced before unregister completed.  Restore the
+         * handler and keep the running feature intact.
+         */
         mutex_unlock(&ksu_mount_hide_mutex);
+        ksu_register_feature_handler(&mount_hide_handler);
+        pr_emerg("mount_hide: refusing quiesce after concurrent enable; restored feature handler\n");
         return -EOPNOTSUPP;
     }
+    WRITE_ONCE(ksu_mount_hide_accepting, false);
+    smp_mb();
     mutex_unlock(&ksu_mount_hide_mutex);
     return 0;
 }
@@ -685,11 +703,23 @@ void __init ksu_mount_hide_init(void)
 
     if (ksu_register_feature_handler(&mount_hide_handler))
         pr_err("Failed to register mount_hide feature handler\n");
+}
 
+/*
+ * Publish the default-on static open/show callbacks only after the rest of
+ * module initialization has succeeded.  If init fails earlier, rollback has
+ * nothing published to wait for and can unload safely.
+ */
+void __init ksu_mount_hide_start(void)
+{
     mutex_lock(&ksu_mount_hide_mutex);
     if (ksu_mount_hide_enabled && !ksu_mount_hide_running) {
-        if (!ksu_mount_hide_enable())
+        if (!ksu_mount_hide_enable()) {
             ksu_mount_hide_running = true;
+        } else {
+            ksu_mount_hide_enabled = false;
+            pr_err("mount_hide: initial enable failed; keeping feature off\n");
+        }
     }
     mutex_unlock(&ksu_mount_hide_mutex);
 }

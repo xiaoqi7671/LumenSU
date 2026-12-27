@@ -19,6 +19,7 @@
 #include "runtime/ksud.h"
 #include "runtime/ksud_boot.h"
 #include "feature/sulog.h"
+#include "feature/mount_hide.h"
 #include "supercall/supercall.h"
 #include "ksu.h"
 #include "infra/file_wrapper.h"
@@ -303,6 +304,8 @@ int __init kernelsu_init(void)
         if (ksu_lifecycle_registration_failed())
             goto init_registration_failed;
     }
+
+    ksu_mount_hide_start();
 
 #ifdef MODULE
 #ifndef CONFIG_KSU_DEBUG
