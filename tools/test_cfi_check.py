@@ -131,6 +131,51 @@ class TraceImmTests(unittest.TestCase):
         elf = fake_elf(insns)
         self.assertEqual(cc.trace_imm_before(elf, 0x1000, 2, "w17", bits=32), 0xABCD1234)
 
+    def test_movn_alias_with_movk(self):
+        # mov w17, #-2 (MOVN alias); movk w17, #0xabcd, lsl #16
+        insns = disasm("31008012b179b572", 0x1000)
+        elf = fake_elf(insns)
+        self.assertEqual(cc.trace_imm_before(elf, 0x1000, 2, "w17", bits=32), 0xABCDFFFE)
+
+    def test_kcfi_tail_br_supported(self):
+        # Same strict sequence ending in br x8 instead of blr x8.
+        insns = disasm("10c15fb891f28072b100a0721f02116b40000054004530d400011fd6", 0x1000)
+        elf = fake_elf(insns)
+        idx = [n for n, i in enumerate(insns) if i.mnemonic == "br"][0]
+        self.assertEqual(cc.extract_kcfi_hash_before(elf, 0x1000, idx), (0x00050794, "ok"))
+
+    def test_kcfi_brk_encodes_target_register(self):
+        # Target x9: trap immediate must be 0x8229 (0x8220 + 9).
+        good = disasm("30c15fb891f28072b100a0721f02116b40000054204530d420013fd6", 0x1000)
+        bad = disasm("30c15fb891f28072b100a0721f02116b40000054004530d420013fd6", 0x1000)
+        good_idx = [n for n, i in enumerate(good) if i.mnemonic == "blr"][0]
+        bad_idx = [n for n, i in enumerate(bad) if i.mnemonic == "blr"][0]
+        self.assertEqual(cc.extract_kcfi_hash_before(fake_elf(good), 0x1000, good_idx),
+                         (0x00050794, "ok"))
+        self.assertEqual(cc.extract_kcfi_hash_before(fake_elf(bad), 0x1000, bad_idx),
+                         (None, "incomplete"))
+
+    def test_kcfi_malformed_sequences_incomplete(self):
+        ok = "10c15fb891f28072b100a0721f02116b40000054004530d400013fd6"
+        variants = {
+            "wrong_brk_imm": "10c15fb891f28072b100a0721f02116b40000054204530d400013fd6",
+            "wrong_load_disp": "10815fb891f28072b100a0721f02116b40000054004530d400013fd6",
+            "wrong_load_reg": "32c15fb891f28072b100a0721f02116b40000054004530d400013fd6",
+            "wrong_load_base": "30c15fb891f28072b100a0721f02116b40000054004530d400013fd6",
+            "cmp_unrelated_reg": "10c15fb891f28072b100a0725f02116b40000054004530d400013fd6",
+            "branch_targets_brk": "10c15fb891f28072b100a0721f02116b20000054004530d400013fd6",
+            "wrong_cond": "10c15fb891f28072b100a0721f02116b41000054004530d400013fd6",
+        }
+        self.assertEqual(cc.extract_kcfi_hash_before(
+            fake_elf(disasm(ok, 0x1000)), 0x1000, 6), (0x00050794, "ok"))
+        for name, code in variants.items():
+            with self.subTest(case=name):
+                insns = disasm(code, 0x1000)
+                idx = [n for n, i in enumerate(insns) if i.mnemonic in ("blr", "br")][0]
+                hash_val, reason = cc.extract_kcfi_hash_before(fake_elf(insns), 0x1000, idx)
+                self.assertIsNone(hash_val)
+                self.assertEqual(reason, "incomplete")
+
     def test_no_kcfi_prefix_unprotected(self):
         insns = disasm("00013fd6", 0x1000)  # blr x8
         elf = fake_elf(insns)
@@ -356,6 +401,49 @@ class KcfiHandlerTests(unittest.TestCase):
             data_blob=bytes.fromhex("78563412") + b"\x00" * 8,
         )
         self.assertEqual(report.status(), "PASS")
+
+    def test_malformed_kcfi_prefix_never_pass(self):
+        ok = "10c15fb891f28072b100a0721f02116b40000054004530d400013fd6"
+        variants = {
+            "wrong_brk_imm": "10c15fb891f28072b100a0721f02116b40000054204530d400013fd6",
+            "wrong_load_disp": "10815fb891f28072b100a0721f02116b40000054004530d400013fd6",
+            "wrong_load_reg": "32c15fb891f28072b100a0721f02116b40000054004530d400013fd6",
+            "wrong_load_base": "30c15fb891f28072b100a0721f02116b40000054004530d400013fd6",
+            "cmp_unrelated_reg": "10c15fb891f28072b100a0725f02116b40000054004530d400013fd6",
+            "branch_targets_brk": "10c15fb891f28072b100a0721f02116b20000054004530d400013fd6",
+            "wrong_cond": "10c15fb891f28072b100a0721f02116b41000054004530d400013fd6",
+        }
+        for name, code in variants.items():
+            with self.subTest(case=name):
+                insn_list = disasm(code, 0x1000)
+
+                class Elf:
+                    symbols_by_name = {"__kcfi_typeid_f": [object()]}
+                    insns = insn_list
+                    text_addr = 0
+                    text_size = 0x100
+
+                    def function_for(self, addr):
+                        return (0x1000, 0x1100, "f")
+
+                report = cc.Report("kmi", pathlib.Path("x.ko"))
+                cc.handle_kcfi(Elf(), {}, {}, report)
+                self.assertEqual(report.status(), "INCOMPLETE")
+                self.assertIn("kcfi_unresolved_hash", [i.code for i in report.warnings()])
+
+    def test_unprotected_branch_never_pass(self):
+        insn_list = disasm("00013fd6", 0x1000)
+
+        class Elf:
+            symbols_by_name = {"__kcfi_typeid_f": [object()]}
+            insns = insn_list
+
+            def function_for(self, addr):
+                return (0x1000, 0x1010, "f")
+
+        report = cc.Report("kmi", pathlib.Path("x.ko"))
+        cc.handle_kcfi(Elf(), {}, {}, report)
+        self.assertEqual(report.status(), "INCOMPLETE")
 
     def test_static_target_prefix_mismatch_fail(self):
         report = self._kcfi_report(

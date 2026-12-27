@@ -506,7 +506,8 @@ class ModuleElf:
             self.all_symbols_at_addr.setdefault(int(sym["st_value"]), []).append((name, sym["st_info"]["type"]))
             if name.endswith(".cfi_jt"):
                 self.cfi_jt_addrs.add(int(sym["st_value"]))
-            if sym["st_info"]["type"] == "STT_FUNC" and sym["st_size"]:
+            if (sym["st_info"]["type"] == "STT_FUNC" and sym["st_size"]
+                    and sym["st_shndx"] == self.text_index):
                 start = int(sym["st_value"])
                 end = start + int(sym["st_size"])
                 if start >= self.text_addr and end <= self.text_addr + self.text_size:
@@ -526,7 +527,17 @@ class ModuleElf:
             chunk = self.text_data[rel:rel + (end - start)]
             insns.extend(self.md.disasm(chunk, start))
         insns.sort(key=lambda i: i.address)
-        self.insns = insns
+        # Overlapping/aliased function symbols can disassemble the same address
+        # more than once; keep one instruction per address so sequence checks
+        # and insn_index cannot be confused by duplicates.
+        deduped = []
+        last_addr = None
+        for insn in insns:
+            if last_addr is not None and insn.address == last_addr:
+                continue
+            deduped.append(insn)
+            last_addr = insn.address
+        self.insns = deduped
         self.insn_by_addr = {i.address: i for i in self.insns}
         self.insn_index = {i.address: idx for idx, i in enumerate(self.insns)}
         self._relocs = None
@@ -918,7 +929,11 @@ def trace_imm_before(elf: ModuleElf, func_start: int, before_idx: int, reg: str,
                 if shift >= bits:
                     return None
                 if m == "movn":
-                    if imm <= 0xFFFF:
+                    if op1.imm < 0:
+                        # Capstone may keep a negative MOVN alias as movn;
+                        # the immediate is already sign-extended.
+                        val = op1.imm & mask
+                    elif imm <= 0xFFFF:
                         val = (~((imm << shift) & mask)) & mask
                     else:
                         val = (~imm) & mask
@@ -1103,57 +1118,110 @@ def extract_typeid_before(elf: ModuleElf, func_start: int, call_addr: int) -> in
 
 
 def extract_kcfi_hash_before(elf: ModuleElf, func_start: int, idx: int):
-    """Extract the expected 32-bit KCFI hash from the check prefix before idx.
+    """Extract the expected 32-bit KCFI hash from the strict check prefix before idx.
 
-    Looks for the full pattern in a short window: a -4(type-prefix) load, a
-    cmp against a register built with movz/mov/movn (+ optional movk chunks),
-    and a brk #0x8228 failure instruction before the indirect branch.
+    Expected ARM64 sequence (the brk must be guarded by the conditional branch):
+
+        ldur/ldr wH, [xT, #-4]        ; load type hash for indirect target xT
+        ... movz/mov/movn + movk ...  ; build expected hash in wE
+        cmp wH, wE                    ; hash check
+        b.eq 1f                       ; skip trap on match
+        brk #(0x8220 + xT)            ; x8 -> #0x8228
+    1: blr/br xT                     ; indirect branch / tail call
+
     Returns (hash_or_None, reason) where reason is "ok", "unprotected" or
-    "incomplete".
+    "incomplete".  Missing trap is "unprotected"; any malformed or ambiguous
+    sequence is "incomplete" and must never be reported as a pass.
     """
-    window_start = max(0, idx - 14)
-    window = elf.insns[window_start:idx]
-    brk_rel = None
-    for r in range(len(window) - 1, -1, -1):
-        if window[r].mnemonic == "brk":
-            brk_rel = r
-            break
-    if brk_rel is None:
-        return None, "unprotected"
-    cmp_rel = None
-    for r in range(brk_rel - 1, -1, -1):
-        if window[r].mnemonic == "cmp" and len(window[r].operands) >= 2:
-            cmp_rel = r
-            break
-    if cmp_rel is None:
+    if idx < 0 or idx >= len(elf.insns):
         return None, "incomplete"
-    has_prefix_load = False
-    for wi in window[:cmp_rel]:
-        if wi.mnemonic in ("ldur", "ldr"):
-            mem = ldr_base_disp(wi)
-            if mem is not None and mem[1] == -4:
-                has_prefix_load = True
-                break
-    if not has_prefix_load:
-        return None, "incomplete"
-    cmp_insn = window[cmp_rel]
-    cmp_global_idx = window_start + cmp_rel
-    vals = set()
-    for oi in range(2):
-        op = cmp_insn.operands[oi]
-        if op.type == ARM64_OP_IMM:
-            vals.add(op.imm & 0xFFFFFFFF)
-        else:
-            rn = reg_name(cmp_insn, oi)
-            if not rn:
-                continue
-            v = trace_imm_before(elf, func_start, cmp_global_idx, rn, bits=32, window=48)
-            if v is not None:
-                vals.add(v & 0xFFFFFFFF)
-    if len(vals) != 1:
-        return None, "incomplete"
-    return next(iter(vals)), "ok"
 
+    branch = elf.insns[idx]
+    if branch.mnemonic not in ("blr", "br"):
+        return None, "incomplete"
+
+    # Distinguish a completely absent KCFI prefix from a malformed one.
+    look_start = max(0, idx - 8)
+    if not any(i.mnemonic == "brk" for i in elf.insns[look_start:idx]):
+        return None, "unprotected"
+
+    if idx < 3:
+        return None, "incomplete"
+    target_reg = reg_base(reg_name(branch, 0))
+    if target_reg is None or not re.match(r"^x(?:[0-9]|[12][0-9]|30)$", target_reg):
+        return None, "incomplete"
+    brk_insn = elf.insns[idx - 1]
+    cond_insn = elf.insns[idx - 2]
+    cmp_insn = elf.insns[idx - 3]
+
+    # Clang encodes the indirect target register in the KCFI trap immediate:
+    # brk #(0x8220 + target_reg_number), e.g. x8 -> #0x8228.
+    expected_brk = 0x8220 + int(target_reg[1:])
+    if brk_insn.mnemonic != "brk" or imm_value(brk_insn, 0) != expected_brk:
+        return None, "incomplete"
+    if cond_insn.mnemonic != "b.eq" or imm_value(cond_insn, 0) != branch.address:
+        return None, "incomplete"
+    if cmp_insn.mnemonic != "cmp" or len(cmp_insn.operands) != 2:
+        return None, "incomplete"
+
+    r0 = reg_name(cmp_insn, 0)
+    r1 = reg_name(cmp_insn, 1)
+    if not r0 or not r1 or not (r0.startswith("w") and r1.startswith("w")):
+        return None, "incomplete"
+
+    cmp_global_idx = idx - 3
+    v0 = trace_imm_before(elf, func_start, cmp_global_idx, r0, bits=32, window=48)
+    v1 = trace_imm_before(elf, func_start, cmp_global_idx, r1, bits=32, window=48)
+    if (v0 is None) == (v1 is None):
+        # Both operands unknown, or both look like immediate-built constants:
+        # no unique loaded hash / expected immediate relationship.
+        return None, "incomplete"
+    if v0 is not None:
+        expected = v0 & 0xFFFFFFFF
+        hash_base = reg_base(r1)
+    else:
+        expected = v1 & 0xFFFFFFFF
+        hash_base = reg_base(r0)
+    if hash_base is None:
+        return None, "incomplete"
+
+    # Find the instruction that defines the loaded hash register, without
+    # crossing a function boundary or scanning an unbounded window.
+    load_idx = None
+    j = cmp_global_idx - 1
+    steps = 0
+    while j >= 0 and steps < 48:
+        insn = elf.insns[j]
+        if insn.address < func_start:
+            break
+        if is_write_to(insn, hash_base):
+            load_idx = j
+            break
+        j -= 1
+        steps += 1
+    if load_idx is None:
+        return None, "incomplete"
+
+    load_insn = elf.insns[load_idx]
+    if load_insn.mnemonic not in ("ldur", "ldr"):
+        return None, "incomplete"
+    dest = reg_name(load_insn, 0)
+    if not dest or not dest.startswith("w") or reg_base(dest) != hash_base:
+        return None, "incomplete"
+    mem = ldr_base_disp(load_insn)
+    if mem is None:
+        return None, "incomplete"
+    base_reg, disp = mem
+    if reg_base(base_reg) != target_reg or disp != -4:
+        return None, "incomplete"
+
+    # The branch target register must not be overwritten between the hash load
+    # and the indirect branch, otherwise the checked object is not the target.
+    for j in range(load_idx + 1, idx):
+        if is_write_to(elf.insns[j], target_reg):
+            return None, "incomplete"
+
+    return expected, "ok"
 
 def handle_kcfi(elf: ModuleElf, meta: dict, symbols: dict, report: Report):
     if not any(n.startswith("__kcfi_typeid_") for n in elf.symbols_by_name):
