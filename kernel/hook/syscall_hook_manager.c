@@ -253,6 +253,18 @@ static int ksu_syscall_hook_manager_quiesce(void)
     if (ksu_hook_manager_quiesced)
         return 0;
 
+#if defined(__aarch64__)
+    /*
+     * Static sys_call_table callbacks have no approved pre-entry window
+     * protection.  Refuse before detaching the tracepoint so a denied unload
+     * leaves the running hooks functional and the module reference held.
+     */
+    if (READ_ONCE(ksu_dispatcher_nr) >= 0) {
+        pr_emerg("hook_manager: refusing quiesce: static sys_call_table dispatcher cannot cover CPUs that already fetched the old slot\n");
+        return -EOPNOTSUPP;
+    }
+#endif
+
     pr_info("hook_manager: quiesce\n");
 
     /*
