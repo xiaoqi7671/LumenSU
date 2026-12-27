@@ -256,10 +256,6 @@ fail:
     }
     mutex_unlock(&ksu_observer_lock);
     return ret;
-
-fail_unlock:
-    mutex_unlock(&ksu_observer_lock);
-    return ret;
 }
 
 static int ksu_observer_quiesce(void)
