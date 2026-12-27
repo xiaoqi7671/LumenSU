@@ -128,8 +128,7 @@ static int do_report_event(void __user *arg)
         return -EFAULT;
     }
 
-    switch (cmd.event) {
-    case EVENT_POST_FS_DATA: {
+    if (cmd.event == EVENT_POST_FS_DATA) {
         static bool post_fs_data_lock = false;
 
         // Reset for emulated soft reboot
@@ -143,9 +142,7 @@ static int do_report_event(void __user *arg)
                 on_post_fs_data();
             }
         }
-        break;
-    }
-    case EVENT_BOOT_COMPLETED: {
+    } else if (cmd.event == EVENT_BOOT_COMPLETED) {
         static bool boot_complete_lock = false;
         if (!boot_complete_lock) {
             boot_complete_lock = true;
@@ -156,14 +153,10 @@ static int do_report_event(void __user *arg)
                 on_boot_completed();
             }
         }
-        break;
-    }
-    case EVENT_MODULE_MOUNTED: {
+    } else if (cmd.event == EVENT_MODULE_MOUNTED) {
         pr_info("module mounted!\n");
         on_module_mounted();
-        break;
-    }
-    case EVENT_SERVICES: {
+    } else if (cmd.event == EVENT_SERVICES) {
         if (services_started) {
             pr_info("services already started, skipping\n");
             return 0;
@@ -171,9 +164,6 @@ static int do_report_event(void __user *arg)
         services_started = true;
         pr_info("services triggered\n");
         return 1;
-    }
-    default:
-        break;
     }
 
     return 0;
@@ -508,8 +498,7 @@ static int do_manage_mark(void __user *arg)
         return -EFAULT;
     }
 
-    switch (cmd.operation) {
-    case KSU_MARK_GET: {
+    if (cmd.operation == KSU_MARK_GET) {
         // Get task mark status
         ret = ksu_get_task_mark(cmd.pid);
         if (ret < 0) {
@@ -517,9 +506,7 @@ static int do_manage_mark(void __user *arg)
             return ret;
         }
         cmd.result = (u32)ret;
-        break;
-    }
-    case KSU_MARK_MARK: {
+    } else if (cmd.operation == KSU_MARK_MARK) {
         if (cmd.pid == 0) {
             ksu_mark_all_process();
         } else {
@@ -529,9 +516,7 @@ static int do_manage_mark(void __user *arg)
                 return ret;
             }
         }
-        break;
-    }
-    case KSU_MARK_UNMARK: {
+    } else if (cmd.operation == KSU_MARK_UNMARK) {
         if (cmd.pid == 0) {
             ksu_unmark_all_process();
         } else {
@@ -541,17 +526,12 @@ static int do_manage_mark(void __user *arg)
                 return ret;
             }
         }
-        break;
-    }
-    case KSU_MARK_REFRESH: {
+    } else if (cmd.operation == KSU_MARK_REFRESH) {
         ksu_mark_running_process();
         pr_info("manage_mark: refreshed running processes\n");
-        break;
-    }
-    default: {
+    } else {
         pr_err("manage_mark: invalid operation %u\n", cmd.operation);
         return -EINVAL;
-    }
     }
     if (copy_to_user(arg, &cmd, sizeof(cmd))) {
         pr_err("manage_mark: copy_to_user failed\n");

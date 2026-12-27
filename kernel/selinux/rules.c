@@ -246,27 +246,25 @@ static int sepol_require_not_all(const char *value, const char *name)
 
 static int sepol_expected_argc(u32 cmd)
 {
-    switch (cmd) {
-    case KSU_SEPOLICY_CMD_NORMAL_PERM:
+    if (cmd == KSU_SEPOLICY_CMD_NORMAL_PERM) {
         return 4;
-    case KSU_SEPOLICY_CMD_XPERM:
+    } else if (cmd == KSU_SEPOLICY_CMD_XPERM) {
         return 5;
-    case KSU_SEPOLICY_CMD_TYPE_STATE:
+    } else if (cmd == KSU_SEPOLICY_CMD_TYPE_STATE) {
         return 1;
-    case KSU_SEPOLICY_CMD_TYPE:
-    case KSU_SEPOLICY_CMD_TYPE_ATTR:
+    } else if (cmd == KSU_SEPOLICY_CMD_TYPE || cmd == KSU_SEPOLICY_CMD_TYPE_ATTR) {
         return 2;
-    case KSU_SEPOLICY_CMD_ATTR:
+    } else if (cmd == KSU_SEPOLICY_CMD_ATTR) {
         return 1;
-    case KSU_SEPOLICY_CMD_TYPE_TRANSITION:
+    } else if (cmd == KSU_SEPOLICY_CMD_TYPE_TRANSITION) {
         return 5;
-    case KSU_SEPOLICY_CMD_TYPE_CHANGE:
+    } else if (cmd == KSU_SEPOLICY_CMD_TYPE_CHANGE) {
         return 4;
-    case KSU_SEPOLICY_CMD_GENFSCON:
+    } else if (cmd == KSU_SEPOLICY_CMD_GENFSCON) {
         return 3;
-    default:
-        return -EINVAL;
     }
+
+    return -EINVAL;
 }
 
 static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *header, const char **args)
@@ -274,8 +272,7 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
     bool success = false;
     int ret;
 
-    switch (header->cmd) {
-    case KSU_SEPOLICY_CMD_NORMAL_PERM:
+    if (header->cmd == KSU_SEPOLICY_CMD_NORMAL_PERM) {
         if (header->subcmd == KSU_SEPOLICY_SUBCMD_NORMAL_PERM_ALLOW) {
             success = ksu_allow(db, args[0], args[1], args[2], args[3]);
         } else if (header->subcmd == KSU_SEPOLICY_SUBCMD_NORMAL_PERM_DENY) {
@@ -288,8 +285,7 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
             pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
         }
         return success ? 0 : -EINVAL;
-
-    case KSU_SEPOLICY_CMD_XPERM:
+    } else if (header->cmd == KSU_SEPOLICY_CMD_XPERM) {
         ret = sepol_require_not_all(args[3], "operation");
         if (ret < 0) {
             return ret;
@@ -309,8 +305,7 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
             pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
         }
         return success ? 0 : -EINVAL;
-
-    case KSU_SEPOLICY_CMD_TYPE_STATE:
+    } else if (header->cmd == KSU_SEPOLICY_CMD_TYPE_STATE) {
         ret = sepol_require_not_all(args[0], "type");
         if (ret < 0) {
             return ret;
@@ -324,9 +319,7 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
             pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
         }
         return success ? 0 : -EINVAL;
-
-    case KSU_SEPOLICY_CMD_TYPE:
-    case KSU_SEPOLICY_CMD_TYPE_ATTR:
+    } else if (header->cmd == KSU_SEPOLICY_CMD_TYPE || header->cmd == KSU_SEPOLICY_CMD_TYPE_ATTR) {
         ret = sepol_require_not_all(args[0], "type");
         if (ret < 0) {
             return ret;
@@ -346,8 +339,7 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
             return -EINVAL;
         }
         return 0;
-
-    case KSU_SEPOLICY_CMD_ATTR:
+    } else if (header->cmd == KSU_SEPOLICY_CMD_ATTR) {
         ret = sepol_require_not_all(args[0], "attribute");
         if (ret < 0) {
             return ret;
@@ -358,8 +350,7 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
             return -EINVAL;
         }
         return 0;
-
-    case KSU_SEPOLICY_CMD_TYPE_TRANSITION: {
+    } else if (header->cmd == KSU_SEPOLICY_CMD_TYPE_TRANSITION) {
         const char *object = ALL;
 
         ret = sepol_require_not_all(args[0], "src");
@@ -383,9 +374,7 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
 
         success = ksu_type_transition(db, args[0], args[1], args[2], args[3], object);
         return success ? 0 : -EINVAL;
-    }
-
-    case KSU_SEPOLICY_CMD_TYPE_CHANGE:
+    } else if (header->cmd == KSU_SEPOLICY_CMD_TYPE_CHANGE) {
         ret = sepol_require_not_all(args[0], "src");
         if (ret < 0) {
             return ret;
@@ -411,8 +400,7 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
             pr_err("sepol: unknown subcmd: %d\n", header->subcmd);
         }
         return success ? 0 : -EINVAL;
-
-    case KSU_SEPOLICY_CMD_GENFSCON:
+    } else if (header->cmd == KSU_SEPOLICY_CMD_GENFSCON) {
         ret = sepol_require_not_all(args[0], "name");
         if (ret < 0) {
             return ret;
@@ -431,11 +419,10 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
             return -EINVAL;
         }
         return 0;
-
-    default:
-        pr_err("sepol: unknown cmd: %d\n", header->cmd);
-        return -EINVAL;
     }
+
+    pr_err("sepol: unknown cmd: %d\n", header->cmd);
+    return -EINVAL;
 }
 
 int handle_sepolicy(void __user *user_data, u64 data_len)
