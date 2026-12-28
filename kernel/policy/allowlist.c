@@ -522,12 +522,14 @@ static int write_allow_list(struct file *fp)
 
     mutex_lock(&ksu_uid_policy_mutex);
     hash_for_each (allow_list, i, p, list) {
+        /* Copy the uid before dropping the lock; p may be freed after unlock. */
+        u32 uid = p->profile.curr_uid;
         written = kernel_write(fp, &p->profile, sizeof(p->profile), &off);
         if (written != sizeof(p->profile)) {
             int ret = written < 0 ? (int)written : -EIO;
             mutex_unlock(&ksu_uid_policy_mutex);
             pr_err("save_allow_list write profile uid=%u failed: %zd\n",
-                   p->profile.curr_uid, written);
+                   uid, written);
             return ret;
         }
     }
@@ -585,7 +587,12 @@ static int replace_allow_list(struct file *fp)
     }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
-    target = lookup_noperm(&QSTR(name), dir);
+    /*
+     * lookup_noperm() is a filesystem-internal helper and must not be used by
+     * generic code. lookup_one() is the exported interface for this context;
+     * since 6.16 it takes a qstr and the mount idmap explicitly.
+     */
+    target = lookup_one(&nop_mnt_idmap, &QSTR(name), dir);
 #else
     target = lookup_one_len(name, dir, strlen(name));
 #endif
@@ -602,14 +609,19 @@ static int replace_allow_list(struct file *fp)
             .mnt_idmap = &nop_mnt_idmap,
             .old_parent = dir,
             .new_parent = dir,
-#else
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
             .old_mnt_idmap = &nop_mnt_idmap,
             .new_mnt_idmap = &nop_mnt_idmap,
+            .old_parent = dir,
+            .new_parent = dir,
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+            .old_mnt_idmap = &nop_mnt_idmap,
+            .new_mnt_idmap = &nop_mnt_idmap,
+            .old_dir = d_inode(dir),
+            .new_dir = d_inode(dir),
 #else
             .old_mnt_userns = &init_user_ns,
             .new_mnt_userns = &init_user_ns,
-#endif
             .old_dir = d_inode(dir),
             .new_dir = d_inode(dir),
 #endif
@@ -673,9 +685,14 @@ static void do_persistent_allow_list(struct callback_head *_cb)
     }
 
     filp_close(fp, NULL);
+    /*
+     * The rename has already published the new allowlist. A failure here only
+     * means the directory entry sync was not confirmed; the old file is no
+     * longer guaranteed to be preserved or visible after a crash.
+     */
     ret = sync_allow_list_dir();
     if (ret)
-        pr_err("save_allow_list sync directory failed: %d\n", ret);
+        pr_err("save_allow_list sync directory failed after rename: %d\n", ret);
 
 out:
     revert_creds(saved);

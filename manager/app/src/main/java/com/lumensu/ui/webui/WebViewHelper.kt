@@ -41,7 +41,7 @@ private const val INTERNAL_BLOB_DOWNLOAD_HOST = "blob-download.kernelsu.internal
 
 // Keep Java bridge wrapper objects reachable for the page lifetime.
 // Workaround for Chromium's JS bridge wrapper lifetime issue.
-private const val RETAIN_BRIDGE_WRAPPERS = """
+internal const val RETAIN_BRIDGE_WRAPPERS = """
     (() => {
         const ksu = window.ksu;
         if (!ksu) return;
