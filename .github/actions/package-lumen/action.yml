@@ -1,0 +1,444 @@
+name: Package LumenSU Manager
+description: Build ksud, perform identity randomization, build and sign the four ABI APKs, and verify bundle integrity.
+
+inputs:
+  build_kind:
+    description: 'release or test'
+    required: true
+  version_code:
+    description: 'Fork versionCode shared by LKM, ksud and Manager'
+    required: true
+  expected_cert_size:
+    description: 'Expected APK v2 certificate DER size (hex or decimal)'
+    required: true
+  expected_cert_hash:
+    description: 'Expected APK v2 certificate SHA-256'
+    required: true
+  keystore_base64:
+    description: 'Base64-encoded release keystore (release builds only)'
+    required: false
+    default: ''
+  key_alias:
+    description: 'Release key alias (release builds only)'
+    required: false
+    default: ''
+  keystore_password:
+    description: 'Release keystore password (release builds only)'
+    required: false
+    default: ''
+  key_password:
+    description: 'Release key password (release builds only)'
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Ensure fork CI assets for historical refs
+      shell: bash
+      run: |
+        set -eux
+        if [ ! -f .github/ci-assets/builtin-assets-aarch64-v2.7.0.tar.gz ]; then
+          git fetch origin main --no-tags
+          git checkout FETCH_HEAD -- .github/ci-assets
+        fi
+
+    - name: Restore fork shallow-history boundary
+      shell: bash
+      env:
+        VERSION_CODE: ${{ inputs.version_code }}
+      run: |
+        set -eux
+        boundary=a2bc43feb873c464fad372ef974b068ebad8574e
+        git cat-file -e "$boundary^{commit}"
+        echo "$boundary" > "$(git rev-parse --git-dir)/shallow"
+        commit_count="$(git rev-list --count HEAD)"
+        actual=$((40000 + commit_count + 996))
+        test "$actual" = "$VERSION_CODE"
+        echo "commit count: $commit_count"
+        echo "describe: $(git describe --tags --always)"
+        echo "versionCode: $actual"
+
+    - name: Set up JDK 21
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+
+    - name: Install Android SDK packages
+      shell: bash
+      env:
+        ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      run: |
+        set -eux
+        SDKMANAGER="$(command -v sdkmanager || true)"
+        if [ -z "$SDKMANAGER" ]; then
+          SDKMANAGER="$(find "$ANDROID_SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)"
+        fi
+        test -x "$SDKMANAGER"
+        yes | "$SDKMANAGER" --licenses >/dev/null || true
+        "$SDKMANAGER" --channel=3 --install \
+          "platforms;android-37.2" \
+          "build-tools;37.0.0" \
+          "ndk;30.0.16248370" \
+          "cmake;3.31.6" \
+          "cmake;4.1.2"
+
+    - name: Set up Rust (stable targets)
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+    - name: Install riscv64 nightly Rust toolchain
+      shell: bash
+      run: |
+        set -eux
+        rustup toolchain install nightly-2026-09-23 --profile minimal --component rust-src
+        rustup +nightly-2026-09-23 --version
+
+    - name: Install native build dependencies
+      shell: bash
+      run: |
+        set -eux
+        sudo apt-get update
+        sudo apt-get install -y libclang-dev
+        cargo install cargo-ndk --version 4.1.2 --locked
+
+    - name: Restore embedded aarch64 assets
+      shell: bash
+      env:
+        VERSION_CODE: ${{ inputs.version_code }}
+        EXPECTED_CERT_HASH: ${{ inputs.expected_cert_hash }}
+      run: |
+        set -eux
+        tar -xzf .github/ci-assets/builtin-assets-aarch64-v2.7.0.tar.gz -C userspace/ksud/bin/
+        cp -f lkm-assets/*_kernelsu.ko userspace/ksud/bin/aarch64/
+        test "$(ls lkm-assets/*_kernelsu.ko | wc -l)" -eq 9
+        for ko in lkm-assets/*_kernelsu.ko; do
+          grep -aFq "welcome to KernelSU version ${VERSION_CODE}" "$ko"
+          grep -aFq "${KSU_PACKAGE_NAME}" "$ko"
+          grep -aFq "${EXPECTED_CERT_HASH}" "$ko"
+        done
+        ls -la userspace/ksud/bin/aarch64
+
+    - name: Randomize packaged manager identity
+      shell: bash
+      run: |
+        set -eux
+        python3 - <<'PY' > package-env.sh
+        import pathlib, secrets, string
+
+        root = pathlib.Path("manager/app/src/main")
+        rand = lambda n: "".join(secrets.choice(string.ascii_lowercase) for _ in range(n))
+        ksud_lib = f"lib{rand(10)}.so"
+        core_lib = rand(11)
+        mapping = {
+            "libduuoedsxfh.so": ksud_lib,
+            "gvcjmoqaexw": core_lib,
+            "ocmiokrnklh": rand(11),
+            "xblvmqrmabm": rand(11),
+            "xnbggwhcyum": rand(11),
+            "veyzmyonnjv": rand(11),
+            "tlcpxanthqc": rand(11),
+            "tbndrhohdgv": rand(11),
+        }
+        exts = {".kt", ".java", ".xml", ".cc", ".c", ".h"}
+        for p in root.rglob("*"):
+            if not p.is_file() or p.suffix not in exts and p.name != "CMakeLists.txt":
+                continue
+            text = p.read_text(encoding="utf-8")
+            new = text
+            for old, new_value in mapping.items():
+                new = new.replace(old, new_value)
+            if new != text:
+                p.write_text(new, encoding="utf-8")
+        for p in list(root.rglob("*")):
+            if not p.is_file() or "jniLibs" in p.parts:
+                continue
+            new_name = p.name
+            for old, new_value in mapping.items():
+                new_name = new_name.replace(old, new_value)
+            if new_name != p.name:
+                p.rename(p.with_name(new_name))
+        leftovers = []
+        for p in root.rglob("*"):
+            if not p.is_file() or p.suffix not in exts and p.name != "CMakeLists.txt":
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            for old in mapping:
+                if old in text or old in p.name:
+                    leftovers.append(f"{p}: {old}")
+        if leftovers:
+            raise SystemExit("unrandomized identity remains: " + ", ".join(leftovers))
+        print(f"export KSUD_LIB={ksud_lib}")
+        print(f"export CORE_LIB={core_lib}")
+        print(f"export IDENTITY_APP={mapping['ocmiokrnklh']}")
+        print(f"export IDENTITY_PRELOAD={mapping['xblvmqrmabm']}")
+        PY
+        chmod +x package-env.sh
+        rm -f manager/app/src/main/jniLibs/*/libduuoedsxfh.so
+
+    - name: Build ksud for all four ABIs
+      shell: bash
+      env:
+        ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+        ANDROID_HOME: /usr/local/lib/android/sdk
+        ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/30.0.16248370
+        LIBCLANG_PATH: /usr/local/lib/android/sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/lib
+        VERSION_CODE: ${{ inputs.version_code }}
+      run: |
+        set -eux
+        source package-env.sh
+        touch userspace/ksud/build.rs
+        test -n "${KSUD_LIB:-}"
+        targets=(
+          "aarch64-linux-android 26 arm64-v8a"
+          "armv7-linux-androideabi 26 armeabi-v7a"
+          "x86_64-linux-android 26 x86_64"
+          "riscv64-linux-android 37 riscv64"
+        )
+        for spec in "${targets[@]}"; do
+          read -r triple api abi <<<"$spec"
+          echo "=== building ksud for ${triple} (API ${api} -> ${abi}) ==="
+          source .github/scripts/setup-rust-build.sh "$triple" "$api"
+          if [ "$triple" = riscv64-linux-android ]; then
+            export BINDGEN_EXTRA_CLANG_ARGS_riscv64_linux_android="${BINDGEN_EXTRA_CLANG_ARGS_riscv64_linux_android} --target=riscv64-linux-android${api}"
+          fi
+          case "$triple" in
+            riscv64-*)
+              cargo +nightly-2026-09-23 build --config .github/riscv64-cargo.toml \
+                -Z build-std=std,panic_abort --target "$triple" --release \
+                --manifest-path ./userspace/ksud/Cargo.toml
+              ;;
+            *)
+              cargo build --target "$triple" --release \
+                --manifest-path ./userspace/ksud/Cargo.toml
+              ;;
+          esac
+          ksud="target/${triple}/release/ksud"
+          test -x "$ksud"
+          grep -aFq "$VERSION_CODE" "$ksud"
+          install -Dm755 "$ksud" "manager/app/src/main/jniLibs/${abi}/${KSUD_LIB}"
+        done
+        find manager/app/src/main/jniLibs -maxdepth 2 -type f -printf '%P %s\n' | sort
+
+    - name: Prepare signing config
+      shell: bash
+      env:
+        BUILD_KIND: ${{ inputs.build_kind }}
+        EXPECTED_CERT_SIZE: ${{ inputs.expected_cert_size }}
+        EXPECTED_CERT_HASH: ${{ inputs.expected_cert_hash }}
+        KEYSTORE_BASE64: ${{ inputs.keystore_base64 }}
+        KEY_ALIAS: ${{ inputs.key_alias }}
+        KEYSTORE_PASSWORD: ${{ inputs.keystore_password }}
+        KEY_PASSWORD: ${{ inputs.key_password }}
+      run: |
+        set -eux
+        if [ "$BUILD_KIND" = "test" ]; then
+          test -f test-signing/test.jks
+          test -f test-signing/test-cert.der
+          actual_size="$(stat -c%s test-signing/test-cert.der)"
+          expected_size="$((EXPECTED_CERT_SIZE))"
+          test "$actual_size" -eq "$expected_size"
+          actual_hash="$(sha256sum test-signing/test-cert.der | cut -d' ' -f1)"
+          test "$actual_hash" = "$EXPECTED_CERT_HASH"
+          test "$actual_hash" != "e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8"
+          cp test-signing/test.jks manager/test.jks
+          {
+            echo ""
+            echo "KEYSTORE_FILE=test.jks"
+            echo "KEYSTORE_PASSWORD=testpass123"
+            echo "KEY_ALIAS=lumensu-test"
+            echo "KEY_PASSWORD=testpass123"
+          } >> manager/gradle.properties
+        else
+          test -n "${KEYSTORE_BASE64:-}"
+          test -n "${KEY_ALIAS:-}"
+          test -n "${KEYSTORE_PASSWORD:-}"
+          test -n "${KEY_PASSWORD:-}"
+          echo "$KEYSTORE_BASE64" | base64 -d > manager/key.jks
+          {
+            echo ""
+            echo "KEYSTORE_FILE=key.jks"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD"
+            echo "KEY_ALIAS=$KEY_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASSWORD"
+          } >> manager/gradle.properties
+        fi
+
+    - name: Build manager release APK
+      shell: bash
+      env:
+        ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+        ANDROID_HOME: /usr/local/lib/android/sdk
+        ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/30.0.16248370
+      run: |
+        set -euxo pipefail
+        cd manager
+        chmod +x gradlew
+        ./gradlew :app:assembleRelease --no-daemon --max-workers=2 \
+          -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
+          --console=plain 2>&1 | tee ../manager-gradle.log
+
+    - name: Split and sign all four ABI APKs (v2-only)
+      shell: bash
+      env:
+        BUILD_KIND: ${{ inputs.build_kind }}
+        VERSION_CODE: ${{ inputs.version_code }}
+        KEY_ALIAS: ${{ inputs.key_alias }}
+        KEYSTORE_PASSWORD: ${{ inputs.keystore_password }}
+        KEY_PASSWORD: ${{ inputs.key_password }}
+      run: |
+        set -eux
+        source package-env.sh
+        apk="$(find manager/app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1)"
+        test -n "$apk"
+        if [ "$BUILD_KIND" = "test" ]; then
+          signing_key="manager/test.jks"
+          key_alias="lumensu-test"
+          store_pass="testpass123"
+          key_pass="testpass123"
+        else
+          signing_key="manager/key.jks"
+          key_alias="${KEY_ALIAS:?}"
+          store_pass="${KEYSTORE_PASSWORD:?}"
+          key_pass="${KEY_PASSWORD:?}"
+        fi
+        mkdir -p dist
+        python3 split_apk_by_arch.py \
+          -i "$apk" \
+          -a arm64-v8a -a armeabi-v7a -a x86_64 -a riscv64 \
+          -o dist \
+          -K "$signing_key" -A "$key_alias" \
+          -P "$store_pass" -S "$key_pass"
+        declare -A ksud_names=(
+          [arm64-v8a]=ksud-aarch64-linux-android
+          [armeabi-v7a]=ksud-armv7-linux-androideabi
+          [x86_64]=ksud-x86_64-linux-android
+          [riscv64]=ksud-riscv64-linux-android
+        )
+        for abi in arm64-v8a armeabi-v7a x86_64 riscv64; do
+          apk="$(find dist -maxdepth 1 -name "*-${abi}-release.apk" | head -n 1)"
+          test -n "$apk"
+          out="dist/${ksud_names[$abi]}"
+          unzip -p "$apk" "lib/${abi}/${KSUD_LIB}" > "$out"
+          chmod +x "$out"
+          test -s "$out"
+          grep -aFq "$VERSION_CODE" "$out"
+          if [ "$BUILD_KIND" = "test" ]; then
+            mv "$apk" "${apk%-release.apk}-test.apk"
+          fi
+        done
+        ls -lh dist
+
+    - name: Verify APK signature and version
+      shell: bash
+      env:
+        ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+        BUILD_KIND: ${{ inputs.build_kind }}
+        VERSION_CODE: ${{ inputs.version_code }}
+        EXPECTED_CERT_SIZE: ${{ inputs.expected_cert_size }}
+        EXPECTED_CERT_HASH: ${{ inputs.expected_cert_hash }}
+      run: |
+        set -eux
+        source package-env.sh
+        bt="$ANDROID_SDK_ROOT/build-tools/37.0.0"
+        if [ "$BUILD_KIND" = "test" ]; then
+          apk_type="test"
+        else
+          apk_type="release"
+        fi
+        declare -A ksud_names=(
+          [arm64-v8a]=ksud-aarch64-linux-android
+          [armeabi-v7a]=ksud-armv7-linux-androideabi
+          [x86_64]=ksud-x86_64-linux-android
+          [riscv64]=ksud-riscv64-linux-android
+        )
+        declare -A expected_so_count=(
+          [arm64-v8a]=4
+          [armeabi-v7a]=3
+          [x86_64]=3
+          [riscv64]=3
+        )
+        test -n "${KSUD_LIB:-}"
+        test -n "${CORE_LIB:-}"
+        {
+          echo "### Build artifacts (${BUILD_KIND})"
+          echo "| File | SHA-256 |"
+          echo "|---|---|"
+        } >> "$GITHUB_STEP_SUMMARY"
+        for abi in arm64-v8a armeabi-v7a x86_64 riscv64; do
+          apk="$(find dist -maxdepth 1 -name "*-${abi}-${apk_type}.apk" | head -n 1)"
+          test -n "$apk"
+          echo "=== verifying ${apk} ==="
+          badging="$("$bt/aapt2" dump badging "$apk")"
+          echo "$badging" | head -n 5
+          echo "$badging" | grep -Fq "versionCode='${VERSION_CODE}'"
+          echo "$badging" | grep -Fq "package: name='${KSU_PACKAGE_NAME}'"
+          echo "$badging" | grep -Fq "application-label:'LumenSU'"
+          "$bt/apksigner" verify --print-certs --verbose "$apk" > "apk-verify-${abi}.txt"
+          grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true" "apk-verify-${abi}.txt"
+          grep -Fq "Verified using v3 scheme (APK Signature Scheme v3): false" "apk-verify-${abi}.txt"
+          grep -Fq "Verified using v4 scheme (APK Signature Scheme v4): false" "apk-verify-${abi}.txt"
+          grep -Fq "certificate SHA-256 digest: ${EXPECTED_CERT_HASH}" "apk-verify-${abi}.txt"
+          if [ "$BUILD_KIND" = "test" ]; then
+            ! grep -Fq "certificate SHA-256 digest: e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" "apk-verify-${abi}.txt"
+          fi
+          libs="$(unzip -l "$apk" | awk '/ lib\// {print $4}')"
+          echo "$libs"
+          test "$(echo "$libs" | awk -F/ '{print $2}' | sort -u)" = "$abi"
+          ! echo "$libs" | grep -Fq "libduuoedsxfh.so"
+          ! echo "$libs" | grep -Fq "libgvcjmoqaexw.so"
+          test "$(echo "$libs" | awk "/lib\\/${abi}\\/.*\\.so$/ {n++} END{print n+0}")" -eq "${expected_so_count[$abi]}"
+          embedded_sha="$(unzip -p "$apk" "lib/${abi}/${KSUD_LIB}" | sha256sum | cut -d' ' -f1)"
+          test "$embedded_sha" = "$(sha256sum "dist/${ksud_names[$abi]}" | cut -d' ' -f1)"
+          unzip -l "$apk" | grep -Fq "assets/kpm/kpimg"
+          test "$(unzip -l "$apk" | grep -Ec "assets/kpm/modules/kpm-.*\\.ko$")" -ge 7
+          if [ "$abi" = arm64-v8a ]; then
+            unzip -l "$apk" | grep -Fq "lib/arm64-v8a/libkptools.so"
+          fi
+          python3 tools/verify_bundle.py \
+            --apk "$apk" \
+            --abi "$abi" \
+            --ksud-lib-name "$KSUD_LIB" \
+            --ksud-standalone "dist/${ksud_names[$abi]}" \
+            --version-code "$VERSION_CODE" \
+            --package-name "$KSU_PACKAGE_NAME" \
+            --app-label LumenSU \
+            --expected-cert-size "$EXPECTED_CERT_SIZE" \
+            --expected-cert-sha256 "$EXPECTED_CERT_HASH" \
+            --aapt2 "$bt/aapt2" \
+            --lkm lkm-assets \
+            --expected-so-count "${expected_so_count[$abi]}"
+          for f in "$apk" "dist/${ksud_names[$abi]}"; do
+            echo "| $(basename "$f") | $(sha256sum "$f" | cut -d' ' -f1) |" >> "$GITHUB_STEP_SUMMARY"
+          done
+        done
+        sha256sum dist/*.apk dist/ksud-*
+
+    - name: Write build info
+      shell: bash
+      env:
+        BUILD_KIND: ${{ inputs.build_kind }}
+        VERSION_CODE: ${{ inputs.version_code }}
+        EXPECTED_CERT_SIZE: ${{ inputs.expected_cert_size }}
+        EXPECTED_CERT_HASH: ${{ inputs.expected_cert_hash }}
+      run: |
+        set -eux
+        {
+          echo "BUILD_KIND=${BUILD_KIND}"
+          if [ "$BUILD_KIND" = "test" ]; then
+            echo "TEST_BUILD=true"
+            echo "NOTICE=TEST BUILD ONLY - NOT A RELEASE ARTIFACT - signed with an ephemeral test key"
+          else
+            echo "TEST_BUILD=false"
+            echo "NOTICE=FORMAL RELEASE BUILD - signed with the LumenSU release key"
+          fi
+          echo "VERSION_CODE=${VERSION_CODE}"
+          echo "EXPECTED_CERT_SIZE=${EXPECTED_CERT_SIZE}"
+          echo "EXPECTED_CERT_HASH=${EXPECTED_CERT_HASH}"
+          echo "SOURCE_REF=${GITHUB_REF}"
+          echo "SOURCE_SHA=${GITHUB_SHA}"
+          echo "RUN_ID=${GITHUB_RUN_ID}"
+        } > BUILD_INFO.txt
+        cat BUILD_INFO.txt
