@@ -23,8 +23,8 @@
 #include "feature/mount_hide.h"
 #include "feature/kernel_umount.h"
 #include "infra/symbol_resolver.h"
+#include "infra/kernel_text.h"
 #include "hook/patch_memory.h"
-#include "hook/permanent_gate.h"
 #include "core/lifecycle.h"
 #include "policy/allowlist.h"
 #include "policy/feature.h"
@@ -110,21 +110,19 @@ static DEFINE_MUTEX(ksu_mount_hide_mutex);
 static bool ksu_mount_hide_enabled __read_mostly = true;
 static bool ksu_mount_hide_running __read_mostly = false;
 static bool ksu_mount_hide_accepting __read_mostly = false;
+static bool ksu_mount_hide_ever_published __read_mostly = false;
 
 /*
- * Per-file permanent Gate state.
+ * Per-file static callback state.
  *
- * We deliberately do NOT touch fops->owner or fops->release and install NO
- * release shim:
- *  - .open points at a permanent Open Gate.  When closed, the Gate calls the
- *    original kernel open and never enters module code.
- *  - successful hide-target opens replace p->show with a permanent Show Gate.
- *    When closed, the Gate calls the original kernel show function and never
- *    enters module code.  Historical fds keep pointing at this permanent Gate,
- *    so their lifetime no longer depends on the module image or fops->owner.
- * The only counters needed for unload safety are the two Gate inflight counts:
- * open calls admitted before close are drained by the Open Gate, show calls by
- * the Show Gate.  There is no fd owner/release handoff to restore.
+ * The fops->open slot is patched with a normally compiled static C open
+ * callback; hide-target opens replace p->show with a normally compiled static C
+ * show callback.  We still do not touch fops->owner or fops->release.
+ * Unload is deliberately fail-closed once any callback has been published:
+ * a CPU may have loaded the old open pointer before restore, and historical
+ * fds keep p->show pointing at module text.  Refusing quiesce keeps all such
+ * pointers valid (the module reference is retained) instead of claiming an
+ * unproven safe unload.
  */
 struct ksu_mount_file_hooks {
     const char *name;
@@ -133,14 +131,10 @@ struct ksu_mount_file_hooks {
     ksu_proc_open_fn *open_slot;
     bool open_slot_patched;
     ksu_show_fn orig_show;
-    struct ksu_permanent_gate *open_gate;
-    struct ksu_permanent_gate *show_gate;
-    bool open_gate_closed;
-    bool show_gate_closed;
+    ksu_show_fn show_handler;
 };
 
 static struct ksu_mount_file_hooks ksu_mount_files[3];
-static int ksu_mount_detach_incomplete;
 
 /*
  * High-confidence markers - substrings that only appear in a rendered mount record
@@ -369,19 +363,31 @@ static bool ksu_should_hide_mount_for_current(void)
  * do the scan on the full retry. On a nonzero return (SEQ_SKIP / error) the seq layer
  * discards the bytes itself, so we pass the code through unchanged.
  *
- * Called through the seq iterator's function pointer and calling the original through
- * a raw pointer -> __nocfi.
+ * Called through the seq iterator's function pointer; only the original
+ * kernel show/open pointers are invoked via the raw CFI-exempt leaves below.
  */
-static int __nocfi ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn orig)
+/* Raw kernel show/open calls are the only CFI-exempt leaves; they never call
+ * back into module code. */
+static noinline int __nocfi ksu_raw_call_orig_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn orig)
+{
+    return orig(m, mnt);
+}
+
+static noinline int __nocfi ksu_raw_call_orig_open(struct inode *inode, struct file *file, ksu_proc_open_fn orig)
+{
+    return orig(inode, file);
+}
+
+static int ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu_show_fn orig)
 {
     size_t start;
     int ret;
 
-    if (!m)
-        return orig(m, mnt);
+    if (!m || !READ_ONCE(ksu_mount_hide_enabled))
+        return ksu_raw_call_orig_show(m, mnt, orig);
 
     start = m->count;
-    ret = orig(m, mnt);
+    ret = ksu_raw_call_orig_show(m, mnt, orig);
     if (ret)
         return ret; /* SEQ_SKIP / error: seq layer handles the bytes */
     if (seq_has_overflowed(m))
@@ -396,33 +402,31 @@ static int __nocfi ksu_filter_show(struct seq_file *m, struct vfsmount *mnt, ksu
     return 0;
 }
 
-static int __nocfi ksu_show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)
+static int ksu_show_vfsmnt(struct seq_file *m, struct vfsmount *mnt)
 {
     return ksu_filter_show(m, mnt, ksu_mount_files[0].orig_show);
 }
 
-static int __nocfi ksu_show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
+static int ksu_show_mountinfo(struct seq_file *m, struct vfsmount *mnt)
 {
     return ksu_filter_show(m, mnt, ksu_mount_files[1].orig_show);
 }
 
-static int __nocfi ksu_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
+static int ksu_show_vfsstat(struct seq_file *m, struct vfsmount *mnt)
 {
     return ksu_filter_show(m, mnt, ksu_mount_files[2].orig_show);
 }
 
-static bool __nocfi ksu_install_show_gate(struct file *file, struct ksu_mount_file_hooks *hooks)
+static bool ksu_install_show_filter(struct file *file, struct ksu_mount_file_hooks *hooks)
 {
     struct seq_file *m = file->private_data;
     struct ksu_proc_mounts *p;
-    void *gate_code;
 
     if (!m || !m->private)
         return false;
     p = (struct ksu_proc_mounts *)m->private;
-    gate_code = ksu_permanent_gate_code(hooks->show_gate);
-    if (!gate_code) {
-        pr_warn_once("mount_hide: show Gate missing for %s\n", hooks->name);
+    if (!hooks->show_handler) {
+        pr_warn_once("mount_hide: show handler missing for %s\n", hooks->name);
         return false;
     }
     /*
@@ -435,88 +439,49 @@ static bool __nocfi ksu_install_show_gate(struct file *file, struct ksu_mount_fi
                      hooks->name);
         return false;
     }
-    WRITE_ONCE(p->show, (ksu_show_fn)gate_code);
+    WRITE_ONCE(p->show, hooks->show_handler);
     return true;
 }
 
-static int __nocfi ksu_open_filtered(struct inode *inode, struct file *file,
-                                     struct ksu_mount_file_hooks *hooks)
+static int ksu_open_filtered(struct inode *inode, struct file *file,
+                             struct ksu_mount_file_hooks *hooks)
 {
     int ret;
 
     if (!hooks->orig_open)
         return -EIO;
-    ret = hooks->orig_open(inode, file);
-    /*
-     * accepting is cleared at the start of quiesce.  A race that already read
-     * true installs the permanent Show Gate; if that Gate is closed it falls
-     * back to orig_show by itself, so no module code is reached after unload.
-     */
+    ret = ksu_raw_call_orig_open(inode, file, hooks->orig_open);
+    /* accepting is cleared only on a successful unload quiesce. */
     if (!ret && READ_ONCE(ksu_mount_hide_accepting) &&
         ksu_should_hide_mount_for_current())
-        ksu_install_show_gate(file, hooks);
+        ksu_install_show_filter(file, hooks);
     return ret;
 }
 
-static int __nocfi ksu_mounts_open(struct inode *inode, struct file *file)
+static int ksu_mounts_open(struct inode *inode, struct file *file)
 {
     return ksu_open_filtered(inode, file, &ksu_mount_files[0]);
 }
 
-static int __nocfi ksu_mountinfo_open(struct inode *inode, struct file *file)
+static int ksu_mountinfo_open(struct inode *inode, struct file *file)
 {
     return ksu_open_filtered(inode, file, &ksu_mount_files[1]);
 }
 
-static int __nocfi ksu_mountstats_open(struct inode *inode, struct file *file)
+static int ksu_mountstats_open(struct inode *inode, struct file *file)
 {
     return ksu_open_filtered(inode, file, &ksu_mount_files[2]);
 }
 
 static bool ksu_mount_valid_orig_fn(void *fn, const char *name)
 {
-    int ret = ksu_permanent_gate_validate_orig(fn);
+    int ret = ksu_validate_kernel_text_pointer((unsigned long)fn, name);
 
     if (ret) {
         pr_err("mount_hide: %s original handler 0x%px rejected: %d\n", name, fn, ret);
         return false;
     }
     return true;
-}
-
-static int ksu_mount_create_gates(struct ksu_mount_file_hooks *hooks,
-                                  enum ksu_gate_type type, void *handler,
-                                  void *orig_fn, struct ksu_permanent_gate **out)
-{
-    struct ksu_gate_create_params params;
-    int ret;
-
-    memset(&params, 0, sizeof(params));
-    params.type = type;
-    params.module_handler = handler;
-    params.orig_fn = orig_fn;
-    ret = ksu_permanent_gate_create(&params, out);
-    if (ret)
-        pr_err("mount_hide: create %s type=%u Gate failed: %d\n", hooks->name, type, ret);
-    return ret;
-}
-
-static void ksu_mount_close_unpublished_gates(void)
-{
-    int i;
-
-    for (i = 0; i < ARRAY_SIZE(ksu_mount_files); i++) {
-        struct ksu_mount_file_hooks *h = &ksu_mount_files[i];
-
-        if (h->open_gate && !h->open_gate_closed) {
-            if (!ksu_permanent_gate_close_and_drain(h->open_gate, 30000))
-                h->open_gate_closed = true;
-        }
-        if (h->show_gate && !h->show_gate_closed) {
-            if (!ksu_permanent_gate_close_and_drain(h->show_gate, 30000))
-                h->show_gate_closed = true;
-        }
-    }
 }
 
 static int ksu_mount_restore_open_slot(struct ksu_mount_file_hooks *h)
@@ -529,8 +494,7 @@ static int ksu_mount_restore_open_slot(struct ksu_mount_file_hooks *h)
     orig = h->orig_open;
     ret = ksu_patch_text(h->open_slot, &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
     if (ret) {
-        ksu_mount_detach_incomplete++;
-        pr_err("mount_hide: DETACH_INCOMPLETE restore %s.open failed: %d (slot stays on closed permanent Open Gate)\n",
+        pr_err("mount_hide: DETACH_INCOMPLETE restore %s.open failed: %d (slot stays on static module callback)\n",
                h->name, ret);
         return ret;
     }
@@ -562,7 +526,7 @@ static int ksu_mount_hide_enable(void)
     unsigned long addrs[ARRAY_SIZE(names)] = {};
     int i, j, ret;
 
-    pr_info("mount_hide: init mount hide (permanent open/show gates)\n");
+    pr_info("mount_hide: init mount hide (static open/show callbacks)\n");
 
     ret = ksu_lookup_kernel_symbols(names, addrs, ARRAY_SIZE(names));
     if (ret < 0) {
@@ -578,74 +542,56 @@ static int ksu_mount_hide_enable(void)
     }
 
     memset(ksu_mount_files, 0, sizeof(ksu_mount_files));
-    ksu_mount_detach_incomplete = 0;
 
     for (i = 0; i < 3; i++) {
         struct ksu_mount_file_hooks *h = &ksu_mount_files[i];
 
         h->name = file_names[i];
         h->ops = (struct file_operations *)addrs[i + 3];
-        h->show_gate = NULL;
-        h->open_gate = NULL;
         h->open_slot = &h->ops->open;
         h->orig_open = READ_ONCE(h->ops->open);
         h->orig_show = (ksu_show_fn)addrs[i];
+        h->show_handler = show_handlers[i];
 
         if (!ksu_mount_valid_orig_fn((void *)h->orig_open, h->name) ||
             !ksu_mount_valid_orig_fn((void *)h->orig_show, h->name))
             return -EBUSY;
-
-        ret = ksu_mount_create_gates(h, KSU_GATE_SHOW, (void *)show_handlers[i],
-                                     (void *)h->orig_show, &h->show_gate);
-        if (ret)
-            goto fail_create;
-        ret = ksu_mount_create_gates(h, KSU_GATE_OPEN, (void *)open_handlers[i],
-                                     (void *)h->orig_open, &h->open_gate);
-        if (ret)
-            goto fail_create;
     }
 
     /*
-     * Publish the Open Gates only after every Gate exists.  Owner and release
-     * are intentionally untouched.  A racing open sees accepting=false until
-     * all three slots are installed, so it passes through without installing
-     * a Show Gate.
+     * Publish the static open callbacks only after every original handler is
+     * validated.  Owner and release are intentionally untouched.  A racing
+     * open sees accepting=false until all three slots are installed, so it
+     * passes through without installing a show callback.
      */
     WRITE_ONCE(ksu_mount_hide_accepting, false);
     smp_mb();
     for (i = 0; i < 3; i++) {
         struct ksu_mount_file_hooks *h = &ksu_mount_files[i];
-        ksu_proc_open_fn gate_fn = (ksu_proc_open_fn)ksu_permanent_gate_code(h->open_gate);
+        ksu_proc_open_fn open_fn = open_handlers[i];
 
-        if (!gate_fn) {
-            ret = -EIO;
-            goto fail_publish;
-        }
-        ret = ksu_patch_text(h->open_slot, &gate_fn, sizeof(gate_fn), KSU_PATCH_TEXT_FLUSH_DCACHE);
+        ret = ksu_patch_text(h->open_slot, &open_fn, sizeof(open_fn), KSU_PATCH_TEXT_FLUSH_DCACHE);
         if (ret) {
-            pr_err("mount_hide: patch %s.open to Open Gate failed: %d\n", h->name, ret);
+            pr_err("mount_hide: patch %s.open to static callback failed: %d\n", h->name, ret);
             goto fail_publish;
         }
         h->open_slot_patched = true;
+        WRITE_ONCE(ksu_mount_hide_ever_published, true);
     }
 
     WRITE_ONCE(ksu_mount_hide_accepting, true);
     smp_mb();
-    pr_info("mount_hide: enabled (3/3 open gates + 3/3 show gates; owner/release untouched)\n");
+    pr_info("mount_hide: enabled (3/3 static open + 3/3 static show callbacks; owner/release untouched)\n");
     return 0;
 
 fail_publish:
-    /* Stop new module entries, drain admitted open calls, restore any slots
-     * already patched, and leave failed slots on closed permanent Gates. */
+    /* Stop new module entries and restore any slots already patched.  Any
+     * slot that was patched marks ever_published, so unload remains
+     * fail-closed even if a restore fails. */
     WRITE_ONCE(ksu_mount_hide_accepting, false);
     smp_mb();
-    ksu_mount_close_unpublished_gates();
     for (j = 0; j < i; j++)
         ksu_mount_restore_open_slot(&ksu_mount_files[j]);
-    return ret;
-
-fail_create:
-    ksu_mount_close_unpublished_gates();
     return ret;
 }
 
@@ -662,16 +608,18 @@ static int mount_hide_feature_set(u64 value)
 
     pr_info("mount_hide: set to %d\n", enable);
     mutex_lock(&ksu_mount_hide_mutex);
-    ksu_mount_hide_enabled = enable;
     if (enable) {
         if (!ksu_mount_hide_running) {
             ret = ksu_mount_hide_enable();
             if (!ret)
                 ksu_mount_hide_running = true;
         }
+        if (!ret)
+            ksu_mount_hide_enabled = true;
     } else {
-        /* Keep permanent gates installed; enabled=false makes opens pass
+        /* Keep static callbacks installed; enabled=false makes opens pass
          * through and show filters inert without repeated text patching. */
+        ksu_mount_hide_enabled = false;
     }
     mutex_unlock(&ksu_mount_hide_mutex);
     return ret;
@@ -685,69 +633,52 @@ static const struct ksu_feature_handler mount_hide_handler = {
 };
 
 /*
- * Quiesce order:
- *  1. unregister feature callback (waits for an in-flight set_handler via
- *     feature_mutex), clear accepting;
- *  2. close/drain Open Gates first, so no in-flight open can install a new
- *     Show Gate after we move on;
- *  3. close/drain Show Gates; historical fds keep pointing at permanent closed
- *     Show Gates -> original kernel show;
- *  4. try to restore fops->open.  Failure is DETACH_INCOMPLETE (slot stays on
- *     closed permanent Open Gate), never a hazard.  No fops->owner/release
- *     restore exists because they were never modified.
+ * Quiesce cannot prove unload safety for static proc fops open/show callbacks:
+ * a CPU may have fetched the old open slot before restore, and historical fds
+ * keep p->show pointing at module text.  Refuse before changing live state if
+ * anything was published; only unregister the feature entry and stop accepting
+ * when no callback was ever published.
  */
 static int ksu_mount_hide_quiesce(void)
 {
-    int i, ret, failures = 0;
+    int ret;
 
     pr_info("mount_hide: quiesce\n");
+
+    /*
+     * Once callbacks were published this quiesce will always refuse.  Check
+     * first and leave accepting, the feature handler and live filtering
+     * untouched so a refused unload does not degrade the running boot.
+     */
+    mutex_lock(&ksu_mount_hide_mutex);
+    if (ksu_mount_hide_ever_published || ksu_mount_hide_running) {
+        mutex_unlock(&ksu_mount_hide_mutex);
+        pr_emerg("mount_hide: refusing quiesce: static open/show callbacks were published; pre-entry window and historical fds cannot be proven safe\n");
+        return -EOPNOTSUPP;
+    }
+    mutex_unlock(&ksu_mount_hide_mutex);
+
     ret = ksu_unregister_feature_handler(KSU_FEATURE_MOUNT_HIDE);
     if (ret && ret != -ENOENT) {
         pr_err("mount_hide: unregister feature handler failed: %d\n", ret);
         return ret;
     }
-    WRITE_ONCE(ksu_mount_hide_accepting, false);
-    smp_mb();
 
     mutex_lock(&ksu_mount_hide_mutex);
-    for (i = 0; i < ARRAY_SIZE(ksu_mount_files); i++) {
-        struct ksu_mount_file_hooks *h = &ksu_mount_files[i];
-
-        if (h->open_gate && !h->open_gate_closed) {
-            ret = ksu_permanent_gate_close_and_drain(h->open_gate, 30000);
-            if (ret) {
-                pr_err("mount_hide: %s Open Gate drain failed: %d\n", h->name, ret);
-                failures++;
-                goto out;
-            }
-            h->open_gate_closed = true;
-        }
+    if (ksu_mount_hide_ever_published || ksu_mount_hide_running) {
+        /*
+         * A feature set raced before unregister completed.  Restore the
+         * handler and keep the running feature intact.
+         */
+        mutex_unlock(&ksu_mount_hide_mutex);
+        ksu_register_feature_handler(&mount_hide_handler);
+        pr_emerg("mount_hide: refusing quiesce after concurrent enable; restored feature handler\n");
+        return -EOPNOTSUPP;
     }
-    for (i = 0; i < ARRAY_SIZE(ksu_mount_files); i++) {
-        struct ksu_mount_file_hooks *h = &ksu_mount_files[i];
-
-        if (h->show_gate && !h->show_gate_closed) {
-            ret = ksu_permanent_gate_close_and_drain(h->show_gate, 30000);
-            if (ret) {
-                pr_err("mount_hide: %s Show Gate drain failed: %d\n", h->name, ret);
-                failures++;
-                goto out;
-            }
-            h->show_gate_closed = true;
-        }
-    }
-    for (i = 0; i < ARRAY_SIZE(ksu_mount_files); i++)
-        ksu_mount_restore_open_slot(&ksu_mount_files[i]);
-    ksu_mount_hide_running = false;
-    failures = 0; /* DETACH_INCOMPLETE is safe and tracked separately. */
-    if (ksu_mount_detach_incomplete)
-        pr_warn("mount_hide: quiesced with %d DETACH_INCOMPLETE open slot(s)\n",
-                ksu_mount_detach_incomplete);
+    WRITE_ONCE(ksu_mount_hide_accepting, false);
+    smp_mb();
     mutex_unlock(&ksu_mount_hide_mutex);
     return 0;
-out:
-    mutex_unlock(&ksu_mount_hide_mutex);
-    return failures ? -EBUSY : 0;
 }
 
 static const struct ksu_subsystem ksu_mount_hide_subsystem = {
@@ -772,11 +703,23 @@ void __init ksu_mount_hide_init(void)
 
     if (ksu_register_feature_handler(&mount_hide_handler))
         pr_err("Failed to register mount_hide feature handler\n");
+}
 
+/*
+ * Publish the default-on static open/show callbacks only after the rest of
+ * module initialization has succeeded.  If init fails earlier, rollback has
+ * nothing published to wait for and can unload safely.
+ */
+void __init ksu_mount_hide_start(void)
+{
     mutex_lock(&ksu_mount_hide_mutex);
     if (ksu_mount_hide_enabled && !ksu_mount_hide_running) {
-        if (!ksu_mount_hide_enable())
+        if (!ksu_mount_hide_enable()) {
             ksu_mount_hide_running = true;
+        } else {
+            ksu_mount_hide_enabled = false;
+            pr_err("mount_hide: initial enable failed; keeping feature off\n");
+        }
     }
     mutex_unlock(&ksu_mount_hide_mutex);
 }

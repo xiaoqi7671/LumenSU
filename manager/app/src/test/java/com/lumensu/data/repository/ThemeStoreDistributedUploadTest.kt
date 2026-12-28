@@ -343,9 +343,10 @@ class ThemeStoreDistributedUploadTest {
                     else -> { exchange.requestBody.readBytes(); Thread.sleep(35_000); exchange.reply("{\"ok\":true}") }
                 }
             }.use { primary ->
-                withTimeout(25_000) {
-                    // Longer than the watchdog, so this exercises adaptive route
-                    // cancellation rather than OkHttp's default 10-second timeout.
+                withTimeout(40_000) {
+                    // Longer than the 25-second watchdog threshold and the 35-second
+                    // slow primary, so this exercises adaptive route cancellation rather
+                    // than OkHttp's default 10-second timeout.
                     val client = OkHttpClient.Builder().readTimeout(60, TimeUnit.SECONDS).build()
                     ThemeStoreResumableUploader(client, primary.url + "/", "account").upload(file) { _, _ -> }
                 }

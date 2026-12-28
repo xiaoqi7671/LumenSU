@@ -13,8 +13,12 @@
 // https://github.com/torvalds/linux/commit/89245600941e4e0f87d77f60ee269b5e61ef4e49
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
 #define USE_KCFI 1
+/* KCFI must instrument the indirect kallsyms call sites so their type hash is
+ * checked at runtime. Keep legacy shadow-CFI behavior untouched. */
+#define KSU_RESOLVER_NOCFI
 #else
 #define USE_KCFI 0
+#define KSU_RESOLVER_NOCFI __nocfi
 #endif
 
 #if !USE_KCFI
@@ -59,7 +63,7 @@ struct ksu_lookup_symbol_ctx {
     void *match;
 };
 
-unsigned long __nocfi find_kernel_symbol_exact(const char *symbol_name)
+unsigned long KSU_RESOLVER_NOCFI find_kernel_symbol_exact(const char *symbol_name)
 {
     unsigned long addr = 0;
 #if HAVE_ON_EACH_MATCH_SYMBOL
@@ -125,7 +129,7 @@ static int lookup_symbol_variant_cb(void *data, const char *name, struct module 
     return 0;
 }
 
-static __nocfi void *resolve_symbol_variant(const char *symbol_name, size_t symbol_len)
+static KSU_RESOLVER_NOCFI void *resolve_symbol_variant(const char *symbol_name, size_t symbol_len)
 {
     struct ksu_lookup_symbol_ctx ctx = {
         .symbol_name = symbol_name,
@@ -268,7 +272,7 @@ static int ksu_first_match_cb(void *data, unsigned long addr)
 }
 
 // Indexed per-name lookups, which also strip ".llvm." where the kernel does.
-static __nocfi int ksu_batch_lookup_indexed(struct ksu_batch_ctx *ctx)
+static KSU_RESOLVER_NOCFI int ksu_batch_lookup_indexed(struct ksu_batch_ctx *ctx)
 {
     u32 i;
 
@@ -305,7 +309,7 @@ static __nocfi int ksu_batch_lookup_indexed(struct ksu_batch_ctx *ctx)
  * names) and every name on older kernels, where a lookup by name is a linear
  * scan, is resolved by a single kallsyms walk.
  */
-int __nocfi ksu_lookup_kernel_symbols(const char *const *names, unsigned long *addrs, u32 count)
+int KSU_RESOLVER_NOCFI ksu_lookup_kernel_symbols(const char *const *names, unsigned long *addrs, u32 count)
 {
     struct ksu_batch_ctx *ctx;
     int ret = 0;

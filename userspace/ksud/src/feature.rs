@@ -327,6 +327,25 @@ pub fn set_feature(id: &str, value: u64) -> Result<()> {
         }
     }
 
+    if feature_id == FeatureId::SelinuxHide {
+        if value > 1 {
+            bail!("Feature 'selinux_hide' only accepts 0 or 1");
+        }
+        let state = crate::ksucalls::get_feature(feature_id as u32)
+            .context("Failed to query selinux_hide feature support")?;
+        if !state.supported {
+            bail!("Feature 'selinux_hide' is not supported by the running kernel");
+        }
+        let mut features = load_binary_config().unwrap_or_default();
+        features.insert(feature_id as u32, value);
+        save_binary_config(&features)?;
+        println!(
+            "Feature 'selinux_hide' saved to config as {value} ({}); takes effect after reboot",
+            if value != 0 { "enabled" } else { "disabled" }
+        );
+        return Ok(());
+    }
+
     set_kernel_feature(feature_id, value)?;
 
     println!(
@@ -417,6 +436,24 @@ pub fn save_config() -> Result<()> {
 
     for feature_id in &FeatureId::ALL {
         let id = *feature_id as u32;
+        if *feature_id == FeatureId::SelinuxHide {
+            /*
+             * selinux_hide is restart-effective: the live kernel value may be
+             * the previous boot's state while the config file already holds
+             * the user's desired value.  Preserve the config entry; only seed
+             * it from the live value for migration when no entry exists yet.
+             */
+            if !features.contains_key(&id) {
+                if let Ok(state) = crate::ksucalls::get_feature(id)
+                    && state.supported
+                    && !state.forced
+                {
+                    features.insert(id, state.value);
+                    log::info!("Migrated selinux_hide config = {}", state.value);
+                }
+            }
+            continue;
+        }
         if let Ok(state) = crate::ksucalls::get_feature(id)
             && state.supported
             && !state.forced

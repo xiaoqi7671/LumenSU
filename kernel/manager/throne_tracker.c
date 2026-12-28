@@ -343,9 +343,9 @@ void track_throne(bool prune_only)
 
 		/*
 		 * Signature fallback: crown any APK signed with the canonical
-		 * KernelSU signature, whatever its package name is. The branch
-		 * is a static key, so it is patched out entirely when no
-		 * fallback implementation is registered.
+		 * KernelSU signature, whatever its package name is. The call
+		 * goes through the statically compiled fallback entry, which
+		 * returns immediately while disabled.
 		 */
 		if (ksu_sig_fallback_run(&uid_list))
 			goto prune;
@@ -401,6 +401,14 @@ out_revert_cred:
 static int ksu_throne_quiesce(void)
 {
     ksu_sig_fallback_unregister();
+    /*
+     * Wait for any track_throne() that may have entered the signature
+     * fallback or still holds the tracker state.  track_throne() itself
+     * takes this mutex; pkg_observer (which calls it) is quiesced first by
+     * the lifecycle dependency order.
+     */
+    mutex_lock(&throne_tracker_mutex);
+    mutex_unlock(&throne_tracker_mutex);
     return 0;
 }
 

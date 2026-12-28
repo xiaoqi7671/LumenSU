@@ -2,6 +2,7 @@
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/module.h>
 #include <asm/current.h>
 #include <linux/compat.h>
 #include <linux/cred.h>
@@ -21,7 +22,6 @@
 #include <linux/mutex.h>
 #include <linux/gfp.h>
 #include "core/lifecycle.h"
-#include "hook/permanent_gate.h"
 #include <linux/uio.h>
 #include <linux/stat.h>
 
@@ -197,9 +197,6 @@ void ksu_handle_execveat_ksud(const char *path, struct user_arg_ptr *argv)
 static ssize_t (*orig_read)(struct file *, char __user *, size_t, loff_t *);
 static ssize_t (*orig_read_iter)(struct kiocb *, struct iov_iter *);
 static struct file_operations *fops_proxy;
-static struct ksu_permanent_gate *read_proxy_gate;
-static struct ksu_permanent_gate *read_iter_proxy_gate;
-static struct ksu_permanent_gate *input_event_gate;
 static bool input_event_registered;
 static bool stop_input_hook_work_inited;
 static bool ksud_subsystem_registered;
@@ -450,6 +447,8 @@ static bool is_init_rc(struct file *fp)
 
 static void ksu_install_rc_hook(struct file *file)
 {
+    if (READ_ONCE(ksud_quiescing))
+        return;
     if (!is_init_rc(file)) {
         return;
     }
@@ -472,25 +471,14 @@ static void ksu_install_rc_hook(struct file *file)
     pr_info("read init.rc, comm: %s, rc_count: %zu, module_rc: %zu\n", current->comm, ksu_rc_len, module_rc_len);
 
     // Now we need to proxy the read and modify the result!
-    // We can not modify the source file_operations directly (read-only memory),
-    // and the replacement fops must stay valid after module unload.  Allocate an
-    // unowned permanent page, copy the original fops there, and point the two
-    // callbacks at permanent Gates whose closed fallback calls the original
-    // kernel read/read_iter.
-    orig_read = file->f_op->read;
-    orig_read_iter = file->f_op->read_iter;
-    if (orig_read && !read_proxy_gate) {
-        if (ksu_permanent_gate_wrap_callback((void *)read_proxy, (void *)orig_read, &read_proxy_gate)) {
-            pr_err("ksud: create read_proxy gate failed\n");
-            return;
-        }
-    }
-    if (orig_read_iter && !read_iter_proxy_gate) {
-        if (ksu_permanent_gate_wrap_callback((void *)read_iter_proxy, (void *)orig_read_iter, &read_iter_proxy_gate)) {
-            pr_err("ksud: create read_iter_proxy gate failed\n");
-            return;
-        }
-    }
+    // We can not modify the source file_operations directly (read-only memory).
+    // Install a copied fops with normally compiled static C read/read_iter
+    // callbacks and this module as its owner.  replace_fops() takes the owner
+    // reference for this open file; closing the file drops it from kernel VFS
+    // code, so the wrapper file itself keeps module text resident even after
+    // quiesce.  The copy page is intentionally never freed (as before).
+    orig_read = READ_ONCE(file->f_op->read);
+    orig_read_iter = READ_ONCE(file->f_op->read_iter);
     if (!fops_proxy) {
         fops_proxy = (struct file_operations *)__get_free_page(GFP_KERNEL);
         if (!fops_proxy) {
@@ -499,13 +487,13 @@ static void ksu_install_rc_hook(struct file *file)
         }
     }
     memcpy(fops_proxy, file->f_op, sizeof(struct file_operations));
-    if (orig_read && read_proxy_gate)
-        fops_proxy->read = (ssize_t (*)(struct file *, char __user *, size_t, loff_t *))
-            ksu_permanent_gate_code(read_proxy_gate);
-    if (orig_read_iter && read_iter_proxy_gate)
-        fops_proxy->read_iter = (ssize_t (*)(struct kiocb *, struct iov_iter *))
-            ksu_permanent_gate_code(read_iter_proxy_gate);
-    file->f_op = fops_proxy;
+    fops_proxy->owner = THIS_MODULE;
+    if (orig_read)
+        fops_proxy->read = read_proxy;
+    if (orig_read_iter)
+        fops_proxy->read_iter = read_iter_proxy;
+    smp_wmb();
+    replace_fops(file, fops_proxy);
 }
 
 static void ksu_handle_sys_read(unsigned int fd, char __user **buf_ptr, size_t *count_ptr)
@@ -757,22 +745,13 @@ static int ksu_ksud_quiesce(void)
     if (!READ_ONCE(ksud_subsystem_init_done))
         return 0;
 
-    /* 1. Close the input_event Gate and drain every admitted callback. */
-    if (input_event_gate) {
-        ret = ksu_permanent_gate_close_and_drain(input_event_gate, 30000);
-        if (ret) {
-            pr_err("ksud: input_event gate drain failed: %d\n", ret);
-            return ret;
-        }
-    }
-
-    /* 2. No new work can be queued (gate closed, ksud_quiescing set).  Wait
-     *    for any work queued before the gate close; the worker may itself
-     *    unregister the kprobe. */
+    /* 1. No new work can be queued once ksud_quiescing is set.  Wait for any
+     *    work queued earlier; the worker may itself unregister the kprobe. */
     if (READ_ONCE(stop_input_hook_work_inited))
         cancel_work_sync(&stop_input_hook_work);
 
-    /* 3. Re-check under the same lock as the worker and unregister if needed. */
+    /* 2. Re-check under the same lock as the worker and unregister if needed.
+     *    unregister_kprobe() synchronizes with any in-flight handler. */
     mutex_lock(&ksud_input_lock);
     if (input_event_registered) {
         unregister_kprobe(&input_event_kp);
@@ -780,20 +759,13 @@ static int ksu_ksud_quiesce(void)
     }
     mutex_unlock(&ksud_input_lock);
 
-    if (read_proxy_gate) {
-        ret = ksu_permanent_gate_close_and_drain(read_proxy_gate, 30000);
-        if (ret) {
-            pr_err("ksud: read_proxy gate drain failed: %d\n", ret);
-            return ret;
-        }
-    }
-    if (read_iter_proxy_gate) {
-        ret = ksu_permanent_gate_close_and_drain(read_iter_proxy_gate, 30000);
-        if (ret) {
-            pr_err("ksud: read_iter_proxy gate drain failed: %d\n", ret);
-            return ret;
-        }
-    }
+    /*
+     * read_proxy/read_iter_proxy are normally compiled static callbacks in
+     * fops_proxy, whose owner is THIS_MODULE.  Every open file using that fops
+     * holds a module reference through replace_fops()/fops_get() until VFS
+     * fops_put() runs after ->release, so an open init.rc file pins module text
+     * with no Gate or inflight counter needed.
+     */
 
     /*
      * Direct syscall-table hooks must actually be restored.  -ENOENT means
@@ -848,18 +820,11 @@ void __init ksu_ksud_init()
     if (ret)
         pr_err("ksud: hook __NR_fstat failed: %d\n", ret);
 
-    ret = ksu_permanent_gate_wrap_callback((void *)input_handle_event_handler_pre, NULL,
-                                           &input_event_gate);
-    if (ret) {
-        pr_err("ksud: create input_event gate failed: %d\n", ret);
-    } else {
-        input_event_kp.pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(input_event_gate);
-        ret = register_kprobe(&input_event_kp);
-        pr_info("ksud: input_event_kp: %d\n", ret);
-        mutex_lock(&ksud_input_lock);
-        input_event_registered = (ret == 0);
-        mutex_unlock(&ksud_input_lock);
-    }
+    ret = register_kprobe(&input_event_kp);
+    pr_info("ksud: input_event_kp: %d\n", ret);
+    mutex_lock(&ksud_input_lock);
+    input_event_registered = (ret == 0);
+    mutex_unlock(&ksud_input_lock);
 
     INIT_WORK(&stop_input_hook_work, do_stop_input_hook);
     WRITE_ONCE(stop_input_hook_work_inited, true);

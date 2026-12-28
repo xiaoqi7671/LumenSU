@@ -56,6 +56,7 @@ data class SettingsUiState(
     // SELinux Hide
     val selinuxHideStatus: String = "",
     val isSelinuxHideEnabled: Boolean = false,
+    val isSelinuxHideActive: Boolean = false,
 
     // AVC log spoofing
     val avcSpoofStatus: String = "",

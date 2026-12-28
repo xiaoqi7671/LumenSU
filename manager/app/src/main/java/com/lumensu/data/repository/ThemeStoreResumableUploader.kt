@@ -85,9 +85,9 @@ internal fun Response.uploadJsonOrNull(): String? {
 internal data class ThemeStoreUploadedFile(val uploadId: String, val supportsAttachments: Boolean)
 
 /**
- * A rejected chunk request. A 4xx is the server saying "this request is wrong",
- * so switching ingress only repeats the same failure and poisons the route
- * statistics. Only timeouts and 5xx/429 are worth another route.
+ * A rejected chunk request. On the primary route a non-retryable 4xx is terminal;
+ * edge routes are only an accelerator, so their rejection (expired ticket, redirect,
+ * etc.) must fall back to another ingress without invalidating the account token.
  */
 internal class ThemeUploadHttpException(val status: Int, message: String) : IOException(message) {
     val retryable: Boolean
@@ -310,7 +310,8 @@ internal class ThemeStoreResumableUploader(
                                 break
                             } catch (error: Exception) {
                                 synchronized(lock) { progress.remove(index); report(true) }
-                                val rejected = error is ThemeUploadHttpException && !error.retryable
+                                val rejected = route.ticket == null &&
+                                    error is ThemeUploadHttpException && !error.retryable
                                 val abort = error is CancellationException ||
                                     error is ThemeStoreUnauthorizedException
                                 fault = !(rejected || abort)

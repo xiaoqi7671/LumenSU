@@ -1,4 +1,5 @@
 #include <linux/anon_inodes.h>
+#include <linux/atomic.h>
 #include <linux/err.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
@@ -18,7 +19,6 @@
 #include "arch.h"
 #include "util.h"
 #include "core/lifecycle.h"
-#include "hook/permanent_gate.h"
 #include "klog.h" // IWYU pragma: keep
 
 #define KSU_DRIVER_PERMISSION_SU_SESSION (1UL << 0)
@@ -32,8 +32,9 @@ struct ksu_install_fd_tw {
     int __user *outp;
 };
 
-static struct ksu_permanent_gate *ksu_supercall_reboot_gate;
-static struct ksu_permanent_gate *ksu_supercall_tw_gate;
+static atomic_t ksu_supercall_tw_ever_queued = ATOMIC_INIT(0);
+static atomic_t ksu_supercall_tw_pending = ATOMIC_INIT(0);
+static DEFINE_SPINLOCK(ksu_supercall_tw_lock);
 static bool ksu_supercall_accepting = true;
 static bool ksu_supercall_quiescing;
 static bool ksu_supercall_reboot_registered;
@@ -143,6 +144,7 @@ static void ksu_install_fd_tw_func(struct callback_head *cb)
     }
 
     kfree(tw);
+    atomic_dec(&ksu_supercall_tw_pending);
 }
 
 static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
@@ -154,23 +156,38 @@ static int reboot_handler_pre(struct kprobe *p, struct pt_regs *regs)
     if (magic1 == KSU_INSTALL_MAGIC1 && magic2 == KSU_INSTALL_MAGIC2) {
         struct ksu_install_fd_tw *tw;
         unsigned long arg4 = (unsigned long)PT_REGS_SYSCALL_PARM4(real_regs);
+        unsigned long flags;
 
         tw = kzalloc(sizeof(*tw), GFP_ATOMIC);
         if (!tw)
             return 0;
 
-        if (!READ_ONCE(ksu_supercall_accepting) ||
-            !ksu_permanent_gate_code(ksu_supercall_tw_gate)) {
+        tw->outp = (int __user *)arg4;
+        tw->cb.func = ksu_install_fd_tw_func;
+        /*
+         * Remember that a task_work callback pointing at module text was ever
+         * published, and count pending callbacks for diagnostics.  Quiesce
+         * refuses unload once this flag is set because a task may not return
+         * to userspace (or may already have dequeued the work before entering
+         * the callback), which no inflight counter can cover.  Publication is
+         * serialized with quiesce so a failed task_work_add cannot leave a
+         * stale marker and quiesce cannot miss a successful publication.
+         */
+        spin_lock_irqsave(&ksu_supercall_tw_lock, flags);
+        if (!READ_ONCE(ksu_supercall_accepting)) {
+            spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
             kfree(tw);
             return 0;
         }
-
-        tw->outp = (int __user *)arg4;
-        tw->cb.func = ksu_permanent_gate_code(ksu_supercall_tw_gate);
-
+        atomic_inc(&ksu_supercall_tw_pending);
         if (task_work_add(current, &tw->cb, TWA_RESUME)) {
+            atomic_dec(&ksu_supercall_tw_pending);
+            spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
             kfree(tw);
             pr_warn("install fd add task_work failed\n");
+        } else {
+            atomic_set(&ksu_supercall_tw_ever_queued, 1);
+            spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
         }
     }
 
@@ -184,29 +201,31 @@ static struct kprobe reboot_kp = {
 
 static int ksu_supercall_quiesce(void)
 {
-    int ret;
+    unsigned long flags;
+    bool ever_queued;
 
-    WRITE_ONCE(ksu_supercall_accepting, false);
-    WRITE_ONCE(ksu_supercall_quiescing, true);
-    smp_mb();
-
-    if (ksu_supercall_reboot_gate) {
-        ret = ksu_permanent_gate_close_and_drain(ksu_supercall_reboot_gate, 30000);
-        if (ret) {
-            pr_err("supercall: reboot kprobe gate drain failed: %d\n", ret);
-            return ret;
-        }
+    spin_lock_irqsave(&ksu_supercall_tw_lock, flags);
+    ever_queued = atomic_read(&ksu_supercall_tw_ever_queued);
+    if (!ever_queued) {
+        WRITE_ONCE(ksu_supercall_accepting, false);
+        WRITE_ONCE(ksu_supercall_quiescing, true);
     }
+    spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
+
+    if (ever_queued) {
+        int pending = atomic_read(&ksu_supercall_tw_pending);
+
+        /* Keep accepting/ioctl state untouched: the module stays resident. */
+        pr_emerg("supercall: refusing quiesce: install_fd task_work was queued (pending=%d); queued/dequeued callbacks may still reference module text\n",
+                 pending);
+        return -EOPNOTSUPP;
+    }
+
+    smp_mb();
     if (ksu_supercall_reboot_registered) {
+        /* unregister_kprobe() synchronizes with any in-flight handler. */
         unregister_kprobe(&reboot_kp);
         ksu_supercall_reboot_registered = false;
-    }
-    if (ksu_supercall_tw_gate) {
-        ret = ksu_permanent_gate_close_and_drain(ksu_supercall_tw_gate, 30000);
-        if (ret) {
-            pr_err("supercall: install_fd task_work gate drain failed: %d\n", ret);
-            return ret;
-        }
     }
     return 0;
 }
@@ -237,24 +256,12 @@ void __init ksu_supercalls_init(void)
 
     ksu_supercall_dump_commands();
 
-    rc = ksu_permanent_gate_wrap_callback((void *)ksu_install_fd_tw_func, (void *)kfree,
-                                          &ksu_supercall_tw_gate);
-    if (rc)
-        pr_err("supercall: failed to create install_fd task_work gate: %d\n", rc);
-
-    rc = ksu_permanent_gate_wrap_callback((void *)reboot_handler_pre, NULL,
-                                          &ksu_supercall_reboot_gate);
+    rc = register_kprobe(&reboot_kp);
     if (rc) {
-        pr_err("supercall: failed to create reboot kprobe gate: %d\n", rc);
+        pr_err("reboot kprobe failed: %d\n", rc);
     } else {
-        reboot_kp.pre_handler = (kprobe_pre_handler_t)ksu_permanent_gate_code(ksu_supercall_reboot_gate);
-        rc = register_kprobe(&reboot_kp);
-        if (rc) {
-            pr_err("reboot kprobe failed: %d\n", rc);
-        } else {
-            ksu_supercall_reboot_registered = true;
-            pr_info("reboot kprobe registered successfully\n");
-        }
+        ksu_supercall_reboot_registered = true;
+        pr_info("reboot kprobe registered successfully\n");
     }
 
 }

@@ -21,7 +21,6 @@
 
 #include "infra/file_wrapper.h"
 #include "core/lifecycle.h"
-#include "hook/permanent_gate.h"
 #include <linux/list.h>
 #include <linux/mutex.h>
 
@@ -33,13 +32,13 @@ struct ksu_file_wrapper {
 
 static LIST_HEAD(ksu_file_wrappers);
 static DEFINE_MUTEX(ksu_file_wrappers_lock);
-static struct ksu_permanent_gate *ksu_wrapper_open_gate;
-static struct file_operations *ksu_file_wrapper_inode_fops_perm;
+static bool ksu_file_wrapper_ever_installed;
 
 static struct ksu_file_wrapper *ksu_create_file_wrapper(struct file *fp);
 
 static int ksu_wrapper_open(struct inode *ino, struct file *fp)
 {
+    WRITE_ONCE(ksu_file_wrapper_ever_installed, true);
     struct path *orig_path = fp->f_path.dentry->d_fsdata;
     struct file *orig_file = dentry_open(orig_path, fp->f_flags, current_cred());
     if (IS_ERR(orig_file)) {
@@ -591,15 +590,6 @@ int ksu_install_file_wrapper(int fd)
     }
     if (wrapper_sec)
         wrapper_sec->sid = ksu_file_sid;
-    // Install the permanent fops page for the inode.  Its open callback is
-    // the permanent open Gate, so after quiesce a reopen cannot enter module
-    // text even if some inode reference survives.
-    if (!ksu_file_wrapper_inode_fops_perm) {
-        ret = -ENOMEM;
-        goto out_put_wrapper_file;
-    }
-    wrapper_inode->i_fop = ksu_file_wrapper_inode_fops_perm;
-
     struct path *orig_path = kmalloc(sizeof(struct path), GFP_KERNEL);
     if (!orig_path) {
         ret = -ENOMEM;
@@ -607,6 +597,14 @@ int ksu_install_file_wrapper(int fd)
     }
     *orig_path = orig_file->f_path;
     path_get(orig_path);
+    /*
+     * Use the normally compiled static inode fops.  Idle inode/dentry
+     * references (for example through an O_PATH fd) can outlive the wrapper
+     * file and still hold pointers into module text, so publish this fops only
+     * once all failure points have passed, and mark module unload fail-closed.
+     */
+    WRITE_ONCE(ksu_file_wrapper_ever_installed, true);
+    wrapper_inode->i_fop = &ksu_file_wrapper_inode_fops;
     // Some applications (such as screen) won't work if the tty's path is weird,
     // Therefore, we use d_dname to spoof it to return the path to the original file.
     wrapper_file->f_path.dentry->d_fsdata = orig_path;
@@ -633,13 +631,16 @@ done:
 static int ksu_file_wrapper_quiesce(void)
 {
     /*
-     * Every live wrapper fd references wrapper->ops.owner == THIS_MODULE and
-     * holds a module reference until VFS fops_put() runs AFTER ->release has
-     * returned.  The inode-fops open callback is a permanent Gate; closing and
-     * draining it prevents any reopen from entering module text.
+     * Every live wrapper fd holds a module reference through
+     * wrapper->ops.owner == THIS_MODULE, but that does NOT cover idle
+     * inode/dentry references (O_PATH cannot take fops_get) or dentry ops.
+     * Once the static inode fops have been published, refuse unload instead of
+     * pretending those lifetimes are safe.
      */
-    if (ksu_wrapper_open_gate)
-        return ksu_permanent_gate_close_and_drain(ksu_wrapper_open_gate, 30000);
+    if (READ_ONCE(ksu_file_wrapper_ever_installed)) {
+        pr_emerg("file_wrapper: refusing quiesce: wrapper inode/dentry or fd may still reference static module callbacks\n");
+        return -EOPNOTSUPP;
+    }
     return 0;
 }
 
@@ -661,25 +662,6 @@ void __init ksu_file_wrapper_init(void)
             return;
         }
         ksu_file_wrapper_subsystem_registered = true;
-    }
-
-    if (!ksu_wrapper_open_gate) {
-        lret = ksu_permanent_gate_wrap_callback_raw((void *)ksu_wrapper_open, NULL, 0,
-                                                    &ksu_wrapper_open_gate);
-        if (lret)
-            pr_err("file_wrapper: failed to create open gate: %d\n", lret);
-    }
-    if (!ksu_file_wrapper_inode_fops_perm) {
-        ksu_file_wrapper_inode_fops_perm = (struct file_operations *)__get_free_page(GFP_KERNEL);
-        if (!ksu_file_wrapper_inode_fops_perm) {
-            pr_err("file_wrapper: failed to allocate permanent inode fops page\n");
-        } else if (ksu_wrapper_open_gate) {
-            memcpy(ksu_file_wrapper_inode_fops_perm, &ksu_file_wrapper_inode_fops,
-                   sizeof(*ksu_file_wrapper_inode_fops_perm));
-            ksu_file_wrapper_inode_fops_perm->owner = NULL;
-            ksu_file_wrapper_inode_fops_perm->open =
-                (int (*)(struct inode *, struct file *))ksu_permanent_gate_code(ksu_wrapper_open_gate);
-        }
     }
 
 

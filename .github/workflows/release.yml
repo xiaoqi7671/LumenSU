@@ -1,0 +1,114 @@
+name: Build LumenSU (Release)
+
+# Formal release build entry.
+# - Always requires 9/9 KMI LKM builds, 9/9 CFI complete PASS, Manager unit tests
+#   and CFI resource/data verification through the reusable prepare workflow.
+# - Has no workflow_dispatch inputs and exposes no switch to skip CFI.
+# - Only package-release receives the release-signing environment secrets.
+# - Artifacts are still delivered as workflow artifacts; publishing a GitHub
+#   Release is a separate explicit step.
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'userspace/**'
+      - 'manager/**'
+      - 'kernel/**'
+      - '.github/workflows/build.yml'
+      - '.github/workflows/release.yml'
+      - '.github/actions/**'
+      - '.github/ci-assets/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'repack_apk.py'
+      - 'split_apk_by_arch.py'
+      - 'tools/**'
+  workflow_dispatch:
+
+env:
+  KSU_PACKAGE_NAME: com.lumensu
+  KSU_EXPECTED_SIZE: "0x311"
+  KSU_EXPECTED_HASH: e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lumensu-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    uses: ./.github/workflows/build.yml
+    with:
+      build_kind: release
+
+  package-release:
+    needs: prepare
+    # Formal gate: this job only starts after the reusable workflow succeeds,
+    # which requires 9/9 LKM builds, 9/9 CFI PASS, Manager unit tests and
+    # tools/verify_cfi_data.py. No workflow input or env can bypass it.
+    environment: release-signing
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download rebuilt LKM modules
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lkm-*
+          path: lkm-assets
+          merge-multiple: true
+
+      - name: Download manager unit test reports
+        uses: actions/download-artifact@v4
+        with:
+          name: LumenSU-manager-test-${{ github.run_number }}
+          path: manager-test-reports
+
+      - name: Package formal release APKs
+        uses: ./.github/actions/package-lumen
+        with:
+          build_kind: release
+          version_code: ${{ needs.prepare.outputs.version_code }}
+          expected_cert_size: ${{ env.KSU_EXPECTED_SIZE }}
+          expected_cert_hash: ${{ env.KSU_EXPECTED_HASH }}
+          keystore_base64: ${{ secrets.KEYSTORE_BASE64 }}
+          key_alias: ${{ secrets.KEY_ALIAS }}
+          keystore_password: ${{ secrets.KEYSTORE_PASSWORD }}
+          key_password: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Upload release package
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumenSU-release-${{ github.run_number }}
+          path: |
+            BUILD_INFO.txt
+            dist/*.apk
+            dist/ksud-*
+            manager-gradle.log
+            apk-verify-*.txt
+            manager-test-reports/**
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumenSU-release-failed-${{ github.run_number }}
+          path: |
+            BUILD_INFO.txt
+            manager-gradle.log
+            apk-verify-*.txt
+            manager-test-reports/**
+            manager/app/build/reports/**
+            manager/app/build/test-results/**
+          if-no-files-found: warn
+          retention-days: 14

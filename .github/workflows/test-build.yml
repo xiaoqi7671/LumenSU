@@ -1,0 +1,104 @@
+name: Build LumenSU (Test)
+
+# Manual test build entry.
+# - Always skips the CFI gate so a test APK can be produced while CFI issues are
+#   still being investigated; LKM, ksud and Manager compilation failures still
+#   fail the workflow.
+# - Never imports secrets or the release-signing environment. APKs are signed
+#   with an ephemeral per-run test key (and matching test LKM modules), carry an
+#   explicit -test.apk / TEST_BUILD marker and cannot be mistaken for release
+#   artifacts.
+# - Never creates a GitHub Release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Tag, branch or commit to build (empty = current ref)'
+        required: false
+        default: ''
+
+env:
+  KSU_PACKAGE_NAME: com.lumensu
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lumensu-test-${{ inputs.source_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    uses: ./.github/workflows/build.yml
+    with:
+      build_kind: test
+      source_ref: ${{ inputs.source_ref }}
+
+  package-test:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Download rebuilt LKM modules
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lkm-*
+          path: lkm-assets
+          merge-multiple: true
+
+      - name: Download manager unit test reports
+        uses: actions/download-artifact@v4
+        with:
+          name: LumenSU-manager-test-${{ github.run_number }}
+          path: manager-test-reports
+
+      - name: Download ephemeral test signing key
+        uses: actions/download-artifact@v4
+        with:
+          name: LumenSU-test-signing-${{ github.run_number }}
+          path: test-signing
+
+      - name: Package test APKs
+        uses: ./.github/actions/package-lumen
+        with:
+          build_kind: test
+          version_code: ${{ needs.prepare.outputs.version_code }}
+          expected_cert_size: ${{ needs.prepare.outputs.test_cert_size }}
+          expected_cert_hash: ${{ needs.prepare.outputs.test_cert_hash }}
+
+      - name: Upload test package
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumenSU-test-${{ github.run_number }}
+          path: |
+            BUILD_INFO.txt
+            dist/*.apk
+            dist/ksud-*
+            manager-gradle.log
+            apk-verify-*.txt
+            manager-test-reports/**
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumenSU-test-failed-${{ github.run_number }}
+          path: |
+            BUILD_INFO.txt
+            manager-gradle.log
+            apk-verify-*.txt
+            manager-test-reports/**
+            manager/app/build/reports/**
+            manager/app/build/test-results/**
+          if-no-files-found: warn
+          retention-days: 14

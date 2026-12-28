@@ -1,5 +1,10 @@
 name: LumenSU PR Check
 
+env:
+  KSU_PACKAGE_NAME: com.lumensu
+  KSU_EXPECTED_SIZE: "0x311"
+  KSU_EXPECTED_HASH: e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8
+
 # PR 只做编译/静态检查：不引用任何 secrets，不生成正式签名 APK。
 on:
   pull_request:
@@ -13,6 +18,7 @@ on:
       - 'Cargo.lock'
       - 'split_apk_by_arch.py'
       - 'repack_apk.py'
+      - 'tools/**'
   workflow_dispatch:
 
 permissions:
@@ -33,7 +39,8 @@ jobs:
       - name: Python helpers syntax
         run: |
           set -eux
-          python3 -m py_compile split_apk_by_arch.py repack_apk.py
+          python3 -m py_compile split_apk_by_arch.py repack_apk.py tools/cfi_check.py tools/pack_cfi_data.py tools/verify_bundle.py tools/verify_cfi_data.py
+          python3 tools/verify_cfi_data.py
       - name: Shell scripts syntax
         run: |
           set -eux
@@ -106,16 +113,78 @@ jobs:
           cd kernel
           make CONFIG_KSU=m CONFIG_KPM=y CC=clang \
             "KSU_VERSION=${KSU_VERSION_CODE}" \
-            "KSU_PACKAGE_NAME=com.lumensu" \
-            "KSU_EXPECTED_SIZE=0x311" \
-            "KSU_EXPECTED_HASH=e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" \
+            "KSU_PACKAGE_NAME=${KSU_PACKAGE_NAME}" \
+            "KSU_EXPECTED_SIZE=${KSU_EXPECTED_SIZE}" \
+            "KSU_EXPECTED_HASH=${KSU_EXPECTED_HASH}" \
             KSU_IS_PR_BUILD=1
           out="${GITHUB_WORKSPACE}/out/lkm"
           mkdir -p "$out"
           cp kernelsu.ko "${out}/${KMI}_kernelsu.ko"
           grep -aFq "welcome to KernelSU version ${KSU_VERSION_CODE}" "${out}/${KMI}_kernelsu.ko"
-          grep -aFq "com.lumensu" "${out}/${KMI}_kernelsu.ko"
-          grep -aFq "e7482a4f083127f9528afc9d6608086ee12ce81f7fe18701c71a3dc348018fb8" "${out}/${KMI}_kernelsu.ko"
+          grep -aFq "${KSU_PACKAGE_NAME}" "${out}/${KMI}_kernelsu.ko"
+          grep -aFq "${KSU_EXPECTED_HASH}" "${out}/${KMI}_kernelsu.ko"
+
+      - name: Upload PR kernelsu.ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: out/lkm/${{ matrix.kmi }}_kernelsu.ko
+          if-no-files-found: error
+          retention-days: 3
+
+  cfi-check:
+    needs: [build-lkm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18-kg5
+          - android17-6.18-kg6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install offline CFI checker dependencies
+        run: python3 -m pip install --quiet pyelftools==0.32 capstone==5.0.7
+
+      - name: Run offline CFI checker unit tests
+        run: python3 tools/test_cfi_check.py -v
+      - name: Download kernelsu.ko for ${{ matrix.kmi }}
+        uses: actions/download-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: lkm-check
+      - name: Offline CFI check (${{ matrix.kmi }})
+        run: |
+          set -eux
+          python3 tools/verify_cfi_data.py
+          python3 tools/cfi_check.py \
+            --kmi "${{ matrix.kmi }}" \
+            --ko "lkm-check/${{ matrix.kmi }}_kernelsu.ko" \
+            --json "cfi-${{ matrix.kmi }}.json"
+          python3 - "${{ matrix.kmi }}" <<'PY'
+          import json, sys
+          kmi = sys.argv[1]
+          with open(f"cfi-{kmi}.json") as f:
+              result = json.load(f)
+          if result.get("status") != "PASS":
+              sys.exit(f"cfi-check for {kmi} did not reach complete PASS: {result.get('status')}")
+          print(f"cfi-check {kmi}: complete PASS")
+          PY
 
   compile-manager:
     needs: version
