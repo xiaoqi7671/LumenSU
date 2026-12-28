@@ -229,6 +229,11 @@ pub fn soft_reboot(no_pid_reset: bool) -> Result<()> {
         ScriptWait::Until(Instant::now() + defs::EMULATED_SOFT_REBOOT_TIMEOUT),
     );
 
+    // Flush writes made by the emulated-soft-reboot stage and builtin zygisk
+    // cleanup before stopping Android services.
+    info!("sync filesystems before stop");
+    rustix::fs::sync();
+
     let mut waitsys = match Waitsys::spawn() {
         Ok(waitsys) => Some(waitsys),
         Err(error) => {

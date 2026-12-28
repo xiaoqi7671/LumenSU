@@ -3,6 +3,7 @@ package com.lumensu.ui.util
 import android.os.SystemClock
 import com.topjohnwu.superuser.io.SuFile
 import com.topjohnwu.superuser.io.SuFileInputStream
+import java.io.File
 import java.io.InputStreamReader
 import java.time.Instant
 import java.time.LocalDate
@@ -17,6 +18,8 @@ private const val SULOG_FILE_PREFIX = "sulog-"
 private const val SULOG_FILE_SUFFIX = ".log"
 private val SULOG_FILE_NAME_REGEX = Regex("""$SULOG_FILE_PREFIX(\d{4}-\d{2}-\d{2})(?:-(\d+))?$SULOG_FILE_SUFFIX""")
 private const val NS_PER_MILLISECOND = 1_000_000L
+internal const val SULOG_UNIX_NS_THRESHOLD = 1_000_000_000_000_000_000L
+private const val BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 private val SULOG_TIMESTAMP_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US)
 
 data class SulogFile(
@@ -122,21 +125,35 @@ fun readSulogFile(path: String): List<String> {
     return lines.toList()
 }
 
-fun parseSulogLines(lines: List<String>): List<SulogEntry> {
-    val currentTimeMillis = System.currentTimeMillis()
-    val uptimeMillis = SystemClock.uptimeMillis()
-    val zoneId = ZoneId.systemDefault()
+fun parseSulogLines(
+    lines: List<String>,
+    currentBootId: String? = readCurrentBootId(),
+    currentTimeMillis: Long = System.currentTimeMillis(),
+    uptimeMillis: Long = SystemClock.uptimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): List<SulogEntry> {
+    var sessionBootId: String? = null
     return lines.mapNotNull { line ->
-        line.takeIf { it.isNotBlank() }?.let {
-            parseSulogLine(
-                line = it,
-                currentTimeMillis = currentTimeMillis,
-                uptimeMillis = uptimeMillis,
-                zoneId = zoneId,
-            )
+        if (line.isBlank()) return@mapNotNull null
+        val fields = parseKeyValueLine(line)
+        if (fields["type"] == "daemon_start" || fields["type"] == "daemon_restart") {
+            fields["boot_id"]?.takeIf { it.isNotBlank() }?.let { sessionBootId = it }
         }
+        parseSulogLine(
+            line = line,
+            currentTimeMillis = currentTimeMillis,
+            uptimeMillis = uptimeMillis,
+            zoneId = zoneId,
+            clock = fields["ts_clock"],
+            logBootId = sessionBootId,
+            currentBootId = currentBootId,
+        )
     }
 }
+
+private fun readCurrentBootId(): String? = runCatching {
+    File(BOOT_ID_PATH).readText().trim().takeIf { it.isNotEmpty() }
+}.getOrNull()
 
 fun buildVisibleSulogEntries(
     entries: List<SulogEntry>,
@@ -158,6 +175,9 @@ fun parseSulogLine(
     currentTimeMillis: Long = System.currentTimeMillis(),
     uptimeMillis: Long = -1L,
     zoneId: ZoneId = ZoneId.systemDefault(),
+    clock: String? = null,
+    logBootId: String? = null,
+    currentBootId: String? = null,
 ): SulogEntry {
     val fields = parseKeyValueLine(line)
     val eventType = when (fields["type"]) {
@@ -177,6 +197,9 @@ fun parseSulogLine(
         currentTimeMillis = currentTimeMillis,
         uptimeMillis = uptimeMillis,
         zoneId = zoneId,
+        clock = clock ?: fields["ts_clock"],
+        logBootId = logBootId,
+        currentBootId = currentBootId,
     )
     return SulogEntry(
         key = key,
@@ -302,19 +325,49 @@ internal fun parseSulogTimestampText(
     currentTimeMillis: Long = System.currentTimeMillis(),
     uptimeMillis: Long = -1L,
     zoneId: ZoneId = ZoneId.systemDefault(),
+    clock: String? = null,
+    logBootId: String? = null,
+    currentBootId: String? = null,
 ): String? {
     val timestampNanos = timestampNs?.toLongOrNull() ?: return null
-    if (timestampNanos < 0 || uptimeMillis < 0) return null
+    if (timestampNanos < 0) return null
 
-    val bootTimeMillis = currentTimeMillis - uptimeMillis
-    if (bootTimeMillis < 0) return null
+    val isUnix = when (clock?.lowercase(Locale.US)) {
+        "unix" -> true
+        "monotonic" -> false
+        else -> timestampNanos >= SULOG_UNIX_NS_THRESHOLD
+    }
+    if (isUnix) {
+        return runCatching {
+            Instant.ofEpochMilli(timestampNanos / NS_PER_MILLISECOND)
+                .atZone(zoneId)
+                .format(SULOG_TIMESTAMP_FORMATTER)
+        }.getOrNull()
+    }
 
-    val eventTimeMillis = bootTimeMillis + (timestampNanos / NS_PER_MILLISECOND)
-    if (eventTimeMillis < 0) return null
+    // Legacy monotonic timestamps are only convertible while the matching boot
+    // is still running. Historical boots must not be guessed with today's
+    // uptime base; show a boot-relative timestamp instead of a wrong date.
+    val belongsToCurrentBoot = currentBootId != null && logBootId == currentBootId
+    if (belongsToCurrentBoot && uptimeMillis >= 0) {
+        val bootTimeMillis = currentTimeMillis - uptimeMillis
+        val eventTimeMillis = bootTimeMillis + (timestampNanos / NS_PER_MILLISECOND)
+        if (bootTimeMillis >= 0 && eventTimeMillis >= 0) {
+            return Instant.ofEpochMilli(eventTimeMillis)
+                .atZone(zoneId)
+                .format(SULOG_TIMESTAMP_FORMATTER)
+        }
+    }
 
-    return Instant.ofEpochMilli(eventTimeMillis)
-        .atZone(zoneId)
-        .format(SULOG_TIMESTAMP_FORMATTER)
+    return formatUptimeTimestamp(timestampNanos / NS_PER_MILLISECOND)
+}
+
+private fun formatUptimeTimestamp(uptimeMillis: Long): String {
+    val totalSeconds = uptimeMillis / 1000
+    val hours = totalSeconds / 3600
+    val minutes = (totalSeconds % 3600) / 60
+    val seconds = totalSeconds % 60
+    return String.format(Locale.US, "uptime %02d:%02d:%02d", hours, minutes, seconds)
 }
 
 internal fun String.toSulogDisplayName(): String {

@@ -258,21 +258,32 @@ void track_throne(bool prune_only)
     loff_t pos = 0;
     loff_t line_start = 0;
     char buf[KSU_MAX_PACKAGE_NAME];
+    bool complete = false;
     for (;;) {
         ssize_t count = kernel_read(fp, &chr, sizeof(chr), &pos);
-        if (count != sizeof(chr))
+        if (count == 0) {
+            // Only a clean EOF after a complete newline-terminated non-empty list is safe to prune from.
+            complete = (line_start == pos) && !list_empty(&uid_list);
             break;
+        }
+        if (count != sizeof(chr)) {
+            pr_err("%s: read " SYSTEM_PACKAGES_LIST_PATH " failed: %zd\n", __func__, count);
+            break;
+        }
         if (chr != '\n')
             continue;
 
         count = kernel_read(fp, buf, sizeof(buf) - 1, &line_start);
         if (count <= 0) {
+            pr_err("%s: short read while parsing " SYSTEM_PACKAGES_LIST_PATH ": %zd\n",
+                   __func__, count);
             break;
         }
         buf[count] = '\0';
 
         struct uid_data *data = kzalloc(sizeof(struct uid_data), GFP_KERNEL);
         if (!data) {
+            pr_err("%s: alloc uid_data failed\n", __func__);
             filp_close(fp, 0);
             goto out;
         }
@@ -304,6 +315,12 @@ void track_throne(bool prune_only)
     // now update uid list
     struct uid_data *np;
     struct uid_data *n;
+
+    if (!complete) {
+        pr_err("%s: incomplete " SYSTEM_PACKAGES_LIST_PATH
+               ", skip manager invalidation and allowlist prune\n", __func__);
+        goto out;
+    }
 
     if (prune_only)
         goto prune;

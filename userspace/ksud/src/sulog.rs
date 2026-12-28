@@ -486,8 +486,22 @@ fn escape_field(value: &str) -> String {
     escaped
 }
 
+// Values above this threshold cannot be boot-relative nanoseconds for any
+// supported device (more than ~31 years of uptime), so they identify new Unix
+// timestamp events without changing the kernel UAPI.
+const UNIX_TIMESTAMP_NS_THRESHOLD: u64 = 1_000_000_000_000_000_000;
+
+fn timestamp_clock_name(ts_ns: u64) -> &'static str {
+    if ts_ns >= UNIX_TIMESTAMP_NS_THRESHOLD {
+        "unix"
+    } else {
+        "monotonic"
+    }
+}
+
 fn format_event_line(header: &EventRecordHeader, event: &SulogEvent) -> String {
     let ts_ns = header.ts_ns;
+    let clock = timestamp_clock_name(ts_ns);
     let seq = header.seq;
     let version = event.version;
     let retval = event.retval;
@@ -497,8 +511,9 @@ fn format_event_line(header: &EventRecordHeader, event: &SulogEvent) -> String {
     let uid = event.uid;
     let euid = event.euid;
     format!(
-        "ts_ns={} seq={} type={} version={} retval={} pid={} tgid={} ppid={} uid={} euid={} comm=\"{}\" file=\"{}\" argv=\"{}\"",
+        "ts_ns={} ts_clock={} seq={} type={} version={} retval={} pid={} tgid={} ppid={} uid={} euid={} comm=\"{}\" file=\"{}\" argv=\"{}\"",
         ts_ns,
+        clock,
         seq,
         event.event_name(),
         version,
@@ -516,12 +531,13 @@ fn format_event_line(header: &EventRecordHeader, event: &SulogEvent) -> String {
 
 fn format_dropped_line(header: &EventRecordHeader, info: &DroppedInfo) -> String {
     let ts_ns = header.ts_ns;
+    let clock = timestamp_clock_name(ts_ns);
     let seq = header.seq;
     let dropped = info.dropped;
     let first_seq = info.first_seq;
     let last_seq = info.last_seq;
     format!(
-        "ts_ns={ts_ns} seq={seq} type=dropped dropped={dropped} first_seq={first_seq} last_seq={last_seq}"
+        "ts_ns={ts_ns} ts_clock={clock} seq={seq} type=dropped dropped={dropped} first_seq={first_seq} last_seq={last_seq}"
     )
 }
 
@@ -798,4 +814,15 @@ pub fn spawn_sulogd() -> Result<()> {
 
 pub fn ensure_sulogd_running() -> Result<()> {
     spawn_sulogd()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::timestamp_clock_name;
+
+    #[test]
+    fn timestamp_clock_names_unix_and_legacy_monotonic_values() {
+        assert_eq!(timestamp_clock_name(1_795_000_000_000_000_000), "unix");
+        assert_eq!(timestamp_clock_name(123_456_789_000), "monotonic");
+    }
 }
