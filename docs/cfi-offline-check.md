@@ -177,14 +177,26 @@ python3 tools/verify_cfi_data.py
 ## 5. CI 防回归流程
 
 - `.github/workflows/build.yml`
-  - `build-lkm` 编译 9 个 KMI 后上传产物。
-  - 新增 `cfi-check` 矩阵任务：在干净的 Ubuntu runner 上安装 `pyelftools`、`capstone`，
-    先运行 `tools/test_cfi_check.py` 单测，再使用仓库内 `tools/cfi-data` 检查全部 9 个
-    `kernelsu.ko`；必须 **退出码为 0 且 JSON `status == "PASS"`**，`FAIL`/`INCOMPLETE`/
-    `ERROR` 都阻断，不再把 WARN 包装成 PASS。
-  - `build-android` 的 `needs` 增加 `cfi-check`，同时 APK 验证步骤对四个 ABI 调用
-    `tools/verify_bundle.py`，检查签名、包名、版本、内嵌 ksud 与独立 ksud 一致性、以及
-    9 个 LKM 中的 package/version/签名哈希。
+  - 作为可复用的准备流程 `workflow_call`，被正式发布入口和测试入口共用。
+  - `manager-test` 独立执行 Manager 单元测试并上传测试报告。
+  - `build-lkm` 矩阵并行编译 9 个 KMI 后上传产物。
+  - `cfi-check` 仅在正式构建（`build_kind: release`）启用：在干净的 Ubuntu runner 上安装
+    `pyelftools`、`capstone`，先运行 `tools/test_cfi_check.py` 单测，再执行
+    `tools/verify_cfi_data.py` 并使用仓库内 `tools/cfi-data` 检查全部 9 个
+    `kernelsu.ko`；必须 **退出码为 0 且 JSON `status == "PASS"`**，
+    `FAIL`/`INCOMPLETE`/`ERROR` 都阻断，不再把 WARN 包装成 PASS。
+- `.github/workflows/release.yml`
+  - 正式发布构建入口（push 到 `main` 或手动 `workflow_dispatch`，没有任何可跳过 CFI 的输入）。
+  - `package-release` 依赖准备流程全部成功（9/9 LKM、9/9 CFI PASS、Manager 单测），下载已构建的
+    9 个 LKM，使用 `release-signing` Environment 中的正式签名凭据；通过共享的
+    `.github/actions/package-lumen` 只打包一次 ksud 与 Manager APK，拆分四个 ABI、v2-only
+    重签并对四个 ABI 调用 `tools/verify_bundle.py` 检查签名、包名、版本、内嵌 ksud 与独立
+    ksud 一致性，以及 9 个 LKM 中的 package/version/签名哈希。
+- `.github/workflows/test-build.yml`
+  - 手动测试构建入口，复用同一套 `build.yml` 和 `.github/actions/package-lumen`。
+  - 仅跳过 `cfi-check` 门禁；LKM、ksud、Manager 编译失败仍会失败。不使用正式签名凭据，
+    而是生成本次运行的临时测试签名密钥和匹配的测试 LKM，产物以 `LumenSU-test-...`、
+    `-test.apk` 和 `TEST_BUILD=true` 明确标识，不创建 GitHub Release。
 - `.github/workflows/pr-check.yml`
   - 静态检查加入 `tools/*.py` 语法检查与 `verify_cfi_data.py` 资源完整性检查。
   - PR 的 `build-lkm` 上传临时产物，并运行同一套 `cfi-check` 矩阵；PR 不接触正式签名，
