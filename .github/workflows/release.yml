@@ -5,25 +5,17 @@ name: Build LumenSU (Release)
 #   and CFI resource/data verification through the reusable prepare workflow.
 # - Has no workflow_dispatch inputs and exposes no switch to skip CFI.
 # - Only package-release receives the release-signing environment secrets.
+# - Trusted refs only: main or a formal version tag (refs/tags/vX.Y.Z). This is
+#   enforced both here and by the release-signing Environment deployment rules.
+# - Automatic trigger is a formal version tag push (not every main push), so a
+#   release tag does not rebuild the same commit already built for main.
 # - Artifacts are still delivered as workflow artifacts; publishing a GitHub
 #   Release is a separate explicit step.
 
 on:
   push:
-    branches: [ main ]
-    paths:
-      - 'userspace/**'
-      - 'manager/**'
-      - 'kernel/**'
-      - '.github/workflows/build.yml'
-      - '.github/workflows/release.yml'
-      - '.github/actions/**'
-      - '.github/ci-assets/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'repack_apk.py'
-      - 'split_apk_by_arch.py'
-      - 'tools/**'
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 env:
@@ -39,16 +31,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ref-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require main or formal version tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == "refs/heads/main" ]]; then
+            echo "Trusted release ref: main"
+            exit 0
+          fi
+          if [[ "${GITHUB_REF}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Trusted release ref: formal version tag ${GITHUB_REF}"
+            exit 0
+          fi
+          echo "Refusing formal release build for untrusted ref: ${GITHUB_REF}" >&2
+          exit 1
+
   prepare:
+    needs: ref-guard
+    if: needs.ref-guard.result == 'success'
     uses: ./.github/workflows/build.yml
     with:
       build_kind: release
 
   package-release:
-    needs: prepare
-    # Formal gate: this job only starts after the reusable workflow succeeds,
-    # which requires 9/9 LKM builds, 9/9 CFI PASS, Manager unit tests and
-    # tools/verify_cfi_data.py. No workflow input or env can bypass it.
+    needs: [ref-guard, prepare]
+    # Formal gate: this job only starts after the trusted-ref guard and reusable
+    # prepare workflow succeed (9/9 LKM builds, 9/9 CFI PASS, Manager unit tests
+    # and tools/verify_cfi_data.py). No workflow input or env can bypass it.
+    if: needs.ref-guard.result == 'success' && needs.prepare.result == 'success'
     environment: release-signing
     runs-on: ubuntu-latest
     timeout-minutes: 120

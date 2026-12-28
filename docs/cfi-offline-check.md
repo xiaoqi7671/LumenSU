@@ -186,7 +186,7 @@ python3 tools/verify_cfi_data.py
     `kernelsu.ko`；必须 **退出码为 0 且 JSON `status == "PASS"`**，
     `FAIL`/`INCOMPLETE`/`ERROR` 都阻断，不再把 WARN 包装成 PASS。
 - `.github/workflows/release.yml`
-  - 正式发布构建入口（push 到 `main` 或手动 `workflow_dispatch`，没有任何可跳过 CFI 的输入）。
+  - 正式发布构建入口（正式版本 Tag `v*` push 或手动 `workflow_dispatch`，仅允许 `main` 或 `refs/tags/vX.Y.Z`，没有任何可跳过 CFI 的输入）；`release-signing` Environment 另有限定 `main` 与 `v*` Tag 的部署保护规则。
   - `package-release` 依赖准备流程全部成功（9/9 LKM、9/9 CFI PASS、Manager 单测），下载已构建的
     9 个 LKM，使用 `release-signing` Environment 中的正式签名凭据；通过共享的
     `.github/actions/package-lumen` 只打包一次 ksud 与 Manager APK，拆分四个 ABI、v2-only

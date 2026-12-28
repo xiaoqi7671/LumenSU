@@ -72,13 +72,14 @@ All builds are produced by GitHub-hosted Actions runners; the repository workflo
 
 ### Formal release build (`release.yml`)
 
-- Trigger: push to `main` or manual `workflow_dispatch`. It accepts no inputs that can disable or weaken the CFI gate.
+- Trigger: push of a formal version tag matching `v*` (for example `v4.0.0`), or manual `workflow_dispatch` on `main` or a formal version tag. It accepts no inputs that can disable or weaken the CFI gate.
+- Trusted refs only: the workflow rejects refs other than `main` or `refs/tags/vX.Y.Z`, and the `release-signing` GitHub Environment is additionally restricted by deployment rules to `main` and `v*` tags, with release tags protected by a repository ruleset. Automatic main pushes do not produce a formal signed build, so creating a release tag does not rebuild a commit that already has a formal artifact.
 - Calls the shared `build.yml` with `build_kind: release`, which runs:
   - the 9-KMI `build-lkm` matrix in parallel; and
   - the 9-KMI `cfi-check` matrix in parallel, with `tools/test_cfi_check.py`, `tools/verify_cfi_data.py` and a required JSON `status == "PASS"` result for every KMI;
   - Manager unit tests (`:app:testDebugUnitTest`).
 - The single `package-release` job requires the shared preparation workflow to succeed (all 9 LKM builds, all 9 CFI checks and Manager unit tests). It downloads the nine already-built LKM modules, builds ksud once, builds the manager release APK once, splits it into four ABI APKs, signs them v2-only, and verifies package identity, version, certificate/signature interoperability, embedded ksud, bundled LKM modules and KPM resources with `tools/verify_bundle.py`.
-- Only this `package-release` job uses the `release-signing` GitHub Environment and its signing secrets. Artifacts are uploaded as `LumenSU-release-<run_number>` for a separate explicit GitHub Release publication step.
+- Only this `package-release` job uses the `release-signing` GitHub Environment and its signing secrets; the workflow-level ref guard and the Environment deployment rules both reject untrusted refs before signing credentials are available. Artifacts are uploaded as `LumenSU-release-<run_number>` for a separate explicit GitHub Release publication step.
 
 ### Shared build details
 
