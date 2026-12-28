@@ -98,9 +98,15 @@ class SuperUserViewModel(
     companion object {
         private const val TAG = "SuperUserViewModel"
 
+        private data class ActiveAppScan(
+            val deferred: Deferred<Result<AppList>>,
+            val forced: Boolean,
+        )
+
         private val appsLock = Any()
         private var cachedAppList: AppList? = null
-        private var appListScan: Deferred<Result<AppList>>? = null
+        private var appListScan: ActiveAppScan? = null
+        private var pendingForcedScan: Deferred<Result<AppList>>? = null
         private val scanScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val groupedAppsLock = Any()
         private var cachedGroupedApps: List<GroupedApps> = emptyList()
@@ -108,23 +114,69 @@ class SuperUserViewModel(
         val apps: List<AppInfo>
             get() = synchronized(appsLock) { cachedAppList?.suApps.orEmpty() }
 
-        // Callers join a scan in flight instead of starting a parallel one. useCache = false
-        // still rescans when none is running, so a fresh screen sees newly installed apps.
+        // Callers join a scan in flight instead of starting a parallel one. A forced
+        // refresh waits for the older scan, then runs repo.getAppList(force = true),
+        // so the old result cannot overwrite the refreshed result. Consecutive forced
+        // requests share one pending forced scan instead of queueing duplicate scans.
         suspend fun loadApps(
             useCache: Boolean,
             repo: SuperUserRepository = SuperUserRepositoryImpl(),
+            force: Boolean = false,
         ): Result<AppList> {
             val scan = synchronized(appsLock) {
-                if (useCache) cachedAppList?.let { return Result.success(it) }
-                appListScan?.takeIf { it.isActive } ?: scanScope.async {
-                    repo.getAppList()
+                if (!force && useCache) {
+                    cachedAppList?.let { return Result.success(it) }
+                }
+                if (force) {
+                    pendingForcedScan?.takeIf { it.isActive }?.let { return@synchronized it }
+                    val active = appListScan?.takeIf { it.deferred.isActive }
+                    if (active != null && active.forced) return@synchronized active.deferred
+                    val previous = active?.deferred
+                    val deferred = scanScope.async {
+                        previous?.join()
+                        repo.getAppList(force = true)
+                            .onSuccess { list ->
+                                synchronized(appsLock) { cachedAppList = list }
+                            }
+                            .onFailure { Log.e(TAG, "loadApps force scan failed", it) }
+                    }
+                    pendingForcedScan = deferred
+                    appListScan = ActiveAppScan(deferred, forced = true)
+                    deferred.invokeOnCompletion {
+                        synchronized(appsLock) {
+                            if (pendingForcedScan === deferred) pendingForcedScan = null
+                            if (appListScan?.deferred === deferred) appListScan = null
+                        }
+                    }
+                    return@synchronized deferred
+                }
+
+                val active = appListScan?.takeIf { it.deferred.isActive }
+                if (active != null) return@synchronized active.deferred
+                val deferred = scanScope.async {
+                    repo.getAppList(force = false)
                         .onSuccess { list ->
                             synchronized(appsLock) { cachedAppList = list }
                         }
                         .onFailure { Log.e(TAG, "loadApps failed", it) }
-                }.also { appListScan = it }
+                }
+                appListScan = ActiveAppScan(deferred, forced = false)
+                deferred.invokeOnCompletion {
+                    synchronized(appsLock) {
+                        if (appListScan?.deferred === deferred) appListScan = null
+                    }
+                }
+                deferred
             }
             return scan.await()
+        }
+
+        internal fun resetAppListStateForTest() {
+            synchronized(appsLock) {
+                cachedAppList = null
+                appListScan = null
+                pendingForcedScan = null
+            }
         }
 
         @JvmStatic
@@ -150,6 +202,7 @@ class SuperUserViewModel(
     private val refreshMutex = Mutex()
     private val searchQuery = MutableStateFlow("")
     private var sortJob: Job? = null
+    private var forceRefreshJob: Job? = null
     var isNeedRefresh = false
         private set
 
@@ -391,11 +444,11 @@ class SuperUserViewModel(
         })
     }
 
-    suspend fun fetchAppList() {
+    suspend fun fetchAppList(force: Boolean = false) {
         refreshMutex.withLock {
             _uiState.update { it.copy(isRefreshing = true, error = null) }
 
-            loadApps(useCache = false, repo = repo).onSuccess { list ->
+            loadApps(useCache = false, repo = repo, force = force).onSuccess { list ->
                 val newApps = list.suApps
                 val (cachedGroups, grouped) = withContext(Dispatchers.IO) {
                     val cached = buildCachedGroups(newApps)
@@ -459,8 +512,19 @@ class SuperUserViewModel(
     }
 
     fun loadAppList(force: Boolean = false, resort: Boolean = true): Job {
+        if (force) {
+            forceRefreshJob?.takeIf { it.isActive }?.let { return it }
+            return viewModelScope.launch {
+                fetchAppList(force = true)
+            }.also { job ->
+                forceRefreshJob = job
+                job.invokeOnCompletion {
+                    if (forceRefreshJob === job) forceRefreshJob = null
+                }
+            }
+        }
         return viewModelScope.launch {
-            if (force || _uiState.value.groupedApps.isEmpty()) {
+            if (_uiState.value.groupedApps.isEmpty()) {
                 fetchAppList()
             } else {
                 refreshAppList(resort)

@@ -18,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap
 internal class DownloadDestination private constructor(
     val uri: Uri,
     val displayName: String,
+    val localPath: String? = null,
     private val openOutput: () -> OutputStream,
     private val publishOutput: () -> Unit,
     private val cleanupOutput: () -> Unit,
@@ -88,6 +89,7 @@ internal class DownloadDestination private constructor(
             return DownloadDestination(
                 uri = uri,
                 displayName = file.name,
+                localPath = file.absolutePath,
                 openOutput = { file.outputStream() },
                 publishOutput = {},
                 cleanupOutput = { file.delete() },

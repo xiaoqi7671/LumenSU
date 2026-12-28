@@ -4,6 +4,7 @@
 #include <linux/module.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/sizes.h>
 #include <linux/workqueue.h>
 #include <linux/moduleparam.h>
 
@@ -35,6 +36,15 @@
 #include "preinit/preinit.h"
 #include "extension/extension.h"
 #include "lifecycle.h"
+
+#ifdef CONFIG_ARM64
+#include <asm/memory.h>
+#include <asm/sysreg.h>
+/* TCR_EL1.TG1 and TCR_EL1.T1SZ: kernel address granule and top-level size. */
+#define KSU_TCR_TG1(tcr) (((tcr) >> 30) & 3)
+#define KSU_TCR_T1SZ(tcr) (((tcr) >> 16) & 0x3f)
+#define KSU_EXPECTED_TG1 (PAGE_SIZE == SZ_16K ? 1 : PAGE_SIZE == SZ_4K ? 2 : 3)
+#endif
 
 #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
 #include <asm/cpufeature.h>
@@ -149,6 +159,28 @@ int __init kernelsu_init(void)
         pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
         pr_alert("*************************************************************");
         return -ENOSYS;
+    }
+#endif
+
+#ifdef CONFIG_ARM64
+    /*
+     * vermagic does not cover the page size and ksuinit overrides it anyway.
+     * If the module was built for a different granule, page table walks fail
+     * and partially installed hooks can panic during init. Reject before
+     * lifecycle init, symbol resolution, or any hook registration runs.
+     */
+    {
+        unsigned long tcr = read_sysreg(tcr_el1);
+        unsigned int tg1 = KSU_TCR_TG1(tcr);
+        unsigned long t1sz = KSU_TCR_T1SZ(tcr);
+        int expected_t1sz = VA_BITS <= 48 ? 64 - VA_BITS : -1;
+
+        if (tg1 != KSU_EXPECTED_TG1 || (expected_t1sz >= 0 && t1sz != expected_t1sz)) {
+            pr_alert("kernelsu: page table mismatch: built for %lu-byte pages, %d-bit VA (expected TG1=%u T1SZ=%d); kernel TCR_EL1=0x%lx has TG1=%u T1SZ=%lu, abort!\n",
+                     PAGE_SIZE, VA_BITS, KSU_EXPECTED_TG1, expected_t1sz,
+                     tcr, tg1, t1sz);
+            return -EINVAL;
+        }
     }
 #endif
 

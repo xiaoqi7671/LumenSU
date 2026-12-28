@@ -1,3 +1,4 @@
+#include <linux/version.h>
 #include <linux/rcupdate.h>
 #include <linux/atomic.h>
 #include <linux/limits.h>
@@ -8,13 +9,18 @@
 #include <linux/capability.h>
 #include <linux/compiler.h>
 #include <linux/fs.h>
+#include <linux/mount.h>
+#include <linux/namei.h>
+#include <linux/user_namespace.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#include <linux/mnt_idmapping.h>
+#endif
 #include <linux/gfp.h>
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/types.h>
-#include <linux/version.h>
 #include <linux/compiler_types.h>
 #include <linux/hashtable.h>
 #include <linux/kref.h>
@@ -32,6 +38,7 @@
 
 #define FILE_MAGIC 0x7f4b5355 // ' KSU', u32
 #define FILE_FORMAT_VERSION 4 // u32
+#define KERNEL_SU_ALLOWLIST_NAME ".allowlist"
 
 #define KSU_APP_PROFILE_PRESERVE_UID 9999 // NOBODY_UID
 #define KSU_DEFAULT_SELINUX_DOMAIN "u:r:" KERNEL_SU_DOMAIN ":s0"
@@ -74,7 +81,8 @@ struct perm_data {
 static DEFINE_HASHTABLE(allow_list, ALLOW_LIST_BITS);
 static u16 allow_list_count = 0;
 
-#define KERNEL_SU_ALLOWLIST "/data/adb/ksu/.allowlist"
+#define KERNEL_SU_ALLOWLIST_DIR "/data/adb/ksu"
+#define KERNEL_SU_ALLOWLIST KERNEL_SU_ALLOWLIST_DIR "/.allowlist"
 
 void ksu_persistent_allow_list(void);
 
@@ -488,41 +496,187 @@ bool ksu_get_allow_list(int *array, u16 length, u16 *out_length, u16 *out_total,
     return true;
 }
 
-// TODO: move to kernel thread or work queue
-static void do_persistent_allow_list(struct callback_head *_cb)
+#define KERNEL_SU_ALLOWLIST_TMP (KERNEL_SU_ALLOWLIST ".tmp")
+
+static int write_allow_list(struct file *fp)
 {
     u32 magic = FILE_MAGIC;
     u32 version = FILE_FORMAT_VERSION;
     struct perm_data *p = NULL;
     loff_t off = 0;
     int i;
-
-    const struct cred *saved = override_creds(ksu_cred);
-    struct file *fp = filp_open(KERNEL_SU_ALLOWLIST, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (IS_ERR(fp)) {
-        pr_err("save_allow_list create file failed: %ld\n", PTR_ERR(fp));
-        goto out;
-    }
+    ssize_t written;
 
     // store magic and version
-    if (kernel_write(fp, &magic, sizeof(magic), &off) != sizeof(magic)) {
-        pr_err("save_allow_list write magic failed.\n");
-        goto close_file;
+    written = kernel_write(fp, &magic, sizeof(magic), &off);
+    if (written != sizeof(magic)) {
+        pr_err("save_allow_list write magic failed: %zd\n", written);
+        return written < 0 ? (int)written : -EIO;
     }
 
-    if (kernel_write(fp, &version, sizeof(version), &off) != sizeof(version)) {
-        pr_err("save_allow_list write version failed.\n");
-        goto close_file;
+    written = kernel_write(fp, &version, sizeof(version), &off);
+    if (written != sizeof(version)) {
+        pr_err("save_allow_list write version failed: %zd\n", written);
+        return written < 0 ? (int)written : -EIO;
     }
 
     mutex_lock(&ksu_uid_policy_mutex);
     hash_for_each (allow_list, i, p, list) {
-        kernel_write(fp, &p->profile, sizeof(p->profile), &off);
+        written = kernel_write(fp, &p->profile, sizeof(p->profile), &off);
+        if (written != sizeof(p->profile)) {
+            int ret = written < 0 ? (int)written : -EIO;
+            mutex_unlock(&ksu_uid_policy_mutex);
+            pr_err("save_allow_list write profile uid=%u failed: %zd\n",
+                   p->profile.curr_uid, written);
+            return ret;
+        }
     }
     mutex_unlock(&ksu_uid_policy_mutex);
 
-close_file:
-    filp_close(fp, 0);
+    return vfs_fsync(fp, 0);
+}
+
+static int unlink_allow_list_tmp(struct file *fp)
+{
+    struct dentry *tmp = fp->f_path.dentry;
+    struct dentry *dir = dget_parent(tmp);
+    int ret;
+
+    ret = mnt_want_write(fp->f_path.mnt);
+    if (ret)
+        goto out_dput_dir;
+
+    inode_lock_nested(d_inode(dir), I_MUTEX_PARENT);
+    if (d_unhashed(tmp) || tmp->d_parent != dir) {
+        ret = -ESTALE;
+        goto out_unlock;
+    }
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    ret = vfs_unlink(&nop_mnt_idmap, d_inode(dir), tmp, NULL);
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+    ret = vfs_unlink(&init_user_ns, d_inode(dir), tmp, NULL);
+#else
+    ret = vfs_unlink(d_inode(dir), tmp, NULL);
+#endif
+out_unlock:
+    inode_unlock(d_inode(dir));
+    mnt_drop_write(fp->f_path.mnt);
+out_dput_dir:
+    dput(dir);
+    return ret;
+}
+
+static int replace_allow_list(struct file *fp)
+{
+    struct dentry *tmp = fp->f_path.dentry;
+    struct dentry *dir = dget_parent(tmp);
+    struct dentry *target = NULL;
+    const char *name = KERNEL_SU_ALLOWLIST_NAME;
+    int ret;
+
+    ret = mnt_want_write(fp->f_path.mnt);
+    if (ret)
+        goto out_dput_dir;
+
+    inode_lock_nested(d_inode(dir), I_MUTEX_PARENT);
+    if (d_unhashed(tmp)) {
+        ret = -ESTALE;
+        goto out_unlock;
+    }
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+    target = lookup_noperm(&QSTR(name), dir);
+#else
+    target = lookup_one_len(name, dir, strlen(name));
+#endif
+    if (IS_ERR(target)) {
+        ret = PTR_ERR(target);
+        target = NULL;
+        goto out_unlock;
+    }
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+    {
+        struct renamedata rd = {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+            .mnt_idmap = &nop_mnt_idmap,
+            .old_parent = dir,
+            .new_parent = dir,
+#else
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+            .old_mnt_idmap = &nop_mnt_idmap,
+            .new_mnt_idmap = &nop_mnt_idmap,
+#else
+            .old_mnt_userns = &init_user_ns,
+            .new_mnt_userns = &init_user_ns,
+#endif
+            .old_dir = d_inode(dir),
+            .new_dir = d_inode(dir),
+#endif
+            .old_dentry = tmp,
+            .new_dentry = target,
+        };
+
+        ret = vfs_rename(&rd);
+    }
+#else
+    ret = vfs_rename(d_inode(dir), tmp, d_inode(dir), target, NULL, 0);
+#endif
+    if (ret)
+        pr_err("save_allow_list rename failed: %d\n", ret);
+
+out_unlock:
+    inode_unlock(d_inode(dir));
+    mnt_drop_write(fp->f_path.mnt);
+out_dput_dir:
+    dput(target);
+    dput(dir);
+    return ret;
+}
+
+static int sync_allow_list_dir(void)
+{
+    struct file *dir_fp;
+    int ret;
+
+    dir_fp = filp_open(KERNEL_SU_ALLOWLIST_DIR, O_RDONLY | O_DIRECTORY, 0);
+    if (IS_ERR(dir_fp))
+        return PTR_ERR(dir_fp);
+
+    ret = vfs_fsync(dir_fp, 0);
+    filp_close(dir_fp, NULL);
+    return ret;
+}
+
+// TODO: move to kernel thread or work queue
+static void do_persistent_allow_list(struct callback_head *_cb)
+{
+    const struct cred *saved = override_creds(ksu_cred);
+    struct file *fp = filp_open(KERNEL_SU_ALLOWLIST_TMP,
+                                O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (IS_ERR(fp)) {
+        pr_err("save_allow_list create temp file failed: %ld\n", PTR_ERR(fp));
+        goto out;
+    }
+
+    int ret = write_allow_list(fp);
+    if (!ret)
+        ret = replace_allow_list(fp);
+
+    if (ret) {
+        int unlink_ret = unlink_allow_list_tmp(fp);
+        filp_close(fp, NULL);
+        if (unlink_ret && unlink_ret != -ENOENT)
+            pr_err("save_allow_list cleanup temp file failed: %d\n", unlink_ret);
+        pr_err("save_allow_list failed: %d, keeping existing allowlist\n", ret);
+        goto out;
+    }
+
+    filp_close(fp, NULL);
+    ret = sync_allow_list_dir();
+    if (ret)
+        pr_err("save_allow_list sync directory failed: %d\n", ret);
+
 out:
     revert_creds(saved);
     kfree(_cb);

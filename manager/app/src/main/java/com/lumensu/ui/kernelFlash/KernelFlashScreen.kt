@@ -1,7 +1,6 @@
 package com.lumensu.ui.kernelFlash
 
 import android.net.Uri
-import android.os.Environment
 import android.widget.Toast
 import androidx.activity.compose.LocalActivity
 import androidx.compose.runtime.Composable
@@ -23,13 +22,10 @@ import com.lumensu.ui.kernelFlash.state.HorizonKernelState
 import com.lumensu.ui.kernelFlash.state.HorizonKernelWorker
 import com.lumensu.ui.navigation3.LocalNavigator
 import com.lumensu.ui.util.reboot
+import com.lumensu.ui.util.saveLogToDownloads
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
@@ -136,13 +132,7 @@ fun KernelFlashScreen(
             scope.launch {
                 val result = withContext(Dispatchers.IO) {
                     runCatching {
-                        val format = SimpleDateFormat("yyyy-MM-dd-HH-mm-ss", Locale.getDefault())
-                        val date = format.format(Date())
-                        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                        dir.mkdirs()
-                        val file = File(dir, "LumenSU_kernel_flash_log_${date}.log")
-                        file.writeText(logContentValue)
-                        file.absolutePath
+                        saveLogToDownloads(context, "LumenSU_kernel_flash_log", logContentValue)
                     }
                 }
                 val message = result.fold(

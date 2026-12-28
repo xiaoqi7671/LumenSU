@@ -2,8 +2,10 @@
 
 use std::fs::File;
 use std::io::{Cursor, Seek, SeekFrom};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 
 use android_bootimg::cpio::{Cpio, CpioEntry};
 use android_bootimg::parser::{BootImage, BootImageVersion, RamdiskImage};
@@ -417,44 +419,89 @@ mod android {
     pub(super) fn post_ota() -> Result<()> {
         use crate::assets::BOOTCTL_PATH;
         use crate::defs::ADB_DIR;
-        let status = Command::new(BOOTCTL_PATH).arg("hal-info").status()?;
-        if !status.success() {
-            return Ok(());
-        }
 
-        let current_slot = Command::new(BOOTCTL_PATH)
-            .arg("get-current-slot")
-            .output()?
-            .stdout;
-        let current_slot = String::from_utf8(current_slot)?;
-        let current_slot = current_slot.trim();
-        let target_slot = i32::from(current_slot == "0");
-
-        Command::new(BOOTCTL_PATH)
-            .arg(format!("set-active-boot-slot {target_slot}"))
-            .status()?;
-
-        let post_fs_data = Path::new(ADB_DIR).join("post-fs-data.d");
-        utils::ensure_dir_exists(&post_fs_data)?;
-        let post_ota_sh = post_fs_data.join("post_ota.sh");
-
-        let sh_content = format!(
-            r"
-{BOOTCTL_PATH} mark-boot-successful
-rm -f {BOOTCTL_PATH}
-rm -f /data/adb/post-fs-data.d/post_ota.sh
-"
-        );
-
-        std::fs::write(&post_ota_sh, sh_content)?;
-        std::fs::set_permissions(post_ota_sh, std::fs::Permissions::from_mode(0o755))?;
-
-        Ok(())
+        super::post_ota_with_bootctl(Path::new(BOOTCTL_PATH), Path::new(ADB_DIR))
     }
 }
 
 #[cfg(target_os = "android")]
 pub use android::*;
+
+fn parse_bootctl_target_slot(output: &str) -> Result<&'static str> {
+    match output.trim() {
+        "0" => Ok("1"),
+        "1" => Ok("0"),
+        other => bail!("invalid bootctl current slot: {other:?}"),
+    }
+}
+
+fn post_ota_with_bootctl(bootctl_path: &Path, adb_dir: &Path) -> Result<()> {
+    let status = Command::new(bootctl_path)
+        .arg("hal-info")
+        .status()
+        .with_context(|| format!("failed to run {} hal-info", bootctl_path.display()))?;
+    if !status.success() {
+        eprintln!("Warning: bootctl hal-info failed ({status}), skipping post-OTA slot switch");
+        return Ok(());
+    }
+
+    let output = Command::new(bootctl_path)
+        .arg("get-current-slot")
+        .output()
+        .with_context(|| format!("failed to run {} get-current-slot", bootctl_path.display()))?;
+    ensure!(
+        output.status.success(),
+        "bootctl get-current-slot failed ({})",
+        output.status
+    );
+    let current_slot = String::from_utf8(output.stdout)
+        .with_context(|| format!("{} get-current-slot output is not UTF-8", bootctl_path.display()))?;
+    let target_slot = parse_bootctl_target_slot(&current_slot).map_err(|e| {
+        anyhow!(
+            "{} get-current-slot failed: {e}",
+            bootctl_path.display()
+        )
+    })?;
+
+    let status = Command::new(bootctl_path)
+        .arg("set-active-boot-slot")
+        .arg(target_slot)
+        .status()
+        .with_context(|| {
+            format!(
+                "failed to run {} set-active-boot-slot {target_slot}",
+                bootctl_path.display()
+            )
+        })?;
+    ensure!(
+        status.success(),
+        "bootctl set-active-boot-slot {target_slot} failed ({status})"
+    );
+
+    let post_fs_data = adb_dir.join("post-fs-data.d");
+    std::fs::create_dir_all(&post_fs_data)
+        .with_context(|| format!("failed to create {}", post_fs_data.display()))?;
+    ensure!(
+        post_fs_data.is_dir(),
+        "{} is not a regular directory",
+        post_fs_data.display()
+    );
+    let post_ota_sh = post_fs_data.join("post_ota.sh");
+
+    let bootctl = bootctl_path.display();
+    let sh_content = format!(
+        r"
+{bootctl} mark-boot-successful
+rm -f {bootctl}
+rm -f /data/adb/post-fs-data.d/post_ota.sh
+"
+    );
+
+    std::fs::write(&post_ota_sh, sh_content)?;
+    std::fs::set_permissions(&post_ota_sh, std::fs::Permissions::from_mode(0o755))?;
+
+    Ok(())
+}
 
 fn map_file(file: &Path) -> Result<Mmap> {
     let mut f = File::open(file).with_context(|| format!("open {}", file.display()))?;
@@ -1521,7 +1568,131 @@ pub fn boot_kernel(command: BootKernelCommand) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_kmi, parse_kmi};
+    use super::{
+        format_kmi, parse_bootctl_target_slot, parse_kmi, post_ota_with_bootctl,
+    };
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    fn write_mock_bootctl(
+        dir: &Path,
+        hal_status: i32,
+        get_status: i32,
+        current_slot: Option<&str>,
+        set_status: i32,
+    ) -> (PathBuf, PathBuf) {
+        let log = dir.join("bootctl.log");
+        let script = dir.join("bootctl");
+        let get_output = current_slot
+            .map(|slot| format!("printf '%s\\n' '{slot}'"))
+            .unwrap_or_default();
+        let body = format!(
+            r#"#!/bin/sh
+{{
+    echo "argc=$#"
+    for arg in "$@"; do
+        echo "arg=$arg"
+    done
+}} >> '{log}'
+case "$1" in
+    hal-info)
+        exit {hal_status}
+        ;;
+    get-current-slot)
+        {get_output}
+        exit {get_status}
+        ;;
+    set-active-boot-slot)
+        exit {set_status}
+        ;;
+    *)
+        exit 97
+        ;;
+esac
+"#,
+            log = log.display(),
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        (script, log)
+    }
+
+    #[test]
+    fn post_ota_switches_to_other_slot_with_separate_arguments() {
+        for (current_slot, target_slot) in [("0", "1"), ("1", "0")] {
+            let temp = tempfile::tempdir().unwrap();
+            let adb_dir = temp.path().join("adb");
+            let (script, log) =
+                write_mock_bootctl(temp.path(), 0, 0, Some(current_slot), 0);
+
+            post_ota_with_bootctl(&script, &adb_dir).unwrap();
+
+            let expected = [
+                "argc=1",
+                "arg=hal-info",
+                "argc=1",
+                "arg=get-current-slot",
+                "argc=2",
+                "arg=set-active-boot-slot",
+                &format!("arg={target_slot}"),
+            ];
+            assert_eq!(
+                fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(),
+                expected
+            );
+
+            let post_ota_sh = adb_dir.join("post-fs-data.d/post_ota.sh");
+            let content = fs::read_to_string(&post_ota_sh).unwrap();
+            assert!(content.contains(&format!("{} mark-boot-successful", script.display())));
+            assert!(content.contains("rm -f /data/adb/post-fs-data.d/post_ota.sh"));
+            assert_eq!(
+                fs::metadata(&post_ota_sh).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+    }
+
+    #[test]
+    fn post_ota_reports_bootctl_failures_and_invalid_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let adb_dir = temp.path().join("adb");
+
+        let (script, log) = write_mock_bootctl(temp.path(), 0, 1, Some("0"), 0);
+        let err = post_ota_with_bootctl(&script, &adb_dir).unwrap_err().to_string();
+        assert!(err.contains("get-current-slot"), "{err}");
+        assert!(err.contains("failed"), "{err}");
+        assert!(!fs::read_to_string(&log).unwrap().contains("set-active-boot-slot"));
+
+        fs::write(&log, "").unwrap();
+        let (script, log) = write_mock_bootctl(temp.path(), 0, 0, Some("2"), 0);
+        let err = post_ota_with_bootctl(&script, &adb_dir).unwrap_err().to_string();
+        assert!(err.contains("invalid bootctl current slot"), "{err}");
+        assert!(!fs::read_to_string(&log).unwrap().contains("set-active-boot-slot"));
+
+        fs::write(&log, "").unwrap();
+        let (script, _) = write_mock_bootctl(temp.path(), 0, 0, Some("0"), 1);
+        let err = post_ota_with_bootctl(&script, &adb_dir).unwrap_err().to_string();
+        assert!(err.contains("set-active-boot-slot 1"), "{err}");
+        assert!(err.contains("failed"), "{err}");
+
+        fs::write(&log, "").unwrap();
+        let (script, log) = write_mock_bootctl(temp.path(), 1, 0, Some("0"), 0);
+        post_ota_with_bootctl(&script, &adb_dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap().lines().collect::<Vec<_>>(),
+            ["argc=1", "arg=hal-info"]
+        );
+    }
+
+    #[test]
+    fn bootctl_slot_parser_accepts_only_zero_or_one() {
+        assert_eq!(parse_bootctl_target_slot("0\n").unwrap(), "1");
+        assert_eq!(parse_bootctl_target_slot(" 1 ").unwrap(), "0");
+        for invalid in ["", "2", "-1", "0\n1", "slot0"] {
+            assert!(parse_bootctl_target_slot(invalid).is_err(), "{invalid:?}");
+        }
+    }
 
     #[test]
     fn kmi_without_generation_split_is_unchanged() {
