@@ -421,7 +421,11 @@ static int do_set_app_profile(void __user *arg)
 
     ret = ksu_set_app_profile(&cmd.profile);
     if (!ret) {
-        ksu_persistent_allow_list();
+        /*
+         * ksu_set_app_profile() schedules persistence centrally only when the
+         * normalized persistent profile content really changed. Do not force a
+         * disk write here for duplicate runtime policy updates.
+         */
         ksu_mark_running_process();
     }
     return ret;
