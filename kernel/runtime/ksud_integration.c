@@ -794,8 +794,17 @@ static void ksu_ksud_release(void)
 
 void ksu_ksud_exit(void);
 
+/*
+ * The ksud execve path can call on_post_fs_data(), which loads the allowlist
+ * and may initialize the observer/tracker.  Stop ksud before allowlist and
+ * throne_tracker quiesce.
+ */
+static const char *const ksu_ksud_deps[] = { "allowlist", "throne_tracker" };
+
 static const struct ksu_subsystem ksu_ksud_subsystem = {
     .name = "ksud",
+    .deps = ksu_ksud_deps,
+    .nr_deps = ARRAY_SIZE(ksu_ksud_deps),
     .quiesce = ksu_ksud_quiesce,
     .release = ksu_ksud_release,
 };

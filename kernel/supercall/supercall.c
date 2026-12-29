@@ -235,8 +235,18 @@ static void ksu_supercall_release_state(void)
     ksu_supercall_cleanup_state();
 }
 
+/*
+ * The supercall ioctl path can mutate the in-memory allowlist (profile
+ * updates, post-fs-data load, boot-completed prune).  It therefore depends on
+ * both allowlist and throne_tracker so lifecycle stops supercall before either
+ * provider enters quiesce.
+ */
+static const char *const ksu_supercall_deps[] = { "allowlist", "throne_tracker" };
+
 static const struct ksu_subsystem ksu_supercall_subsystem = {
     .name = "supercall",
+    .deps = ksu_supercall_deps,
+    .nr_deps = ARRAY_SIZE(ksu_supercall_deps),
     .quiesce = ksu_supercall_quiesce,
     .release = ksu_supercall_release_state,
 };

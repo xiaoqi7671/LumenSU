@@ -311,7 +311,7 @@ static int ksu_observer_quiesce(void)
     return -EOPNOTSUPP;
 }
 
-static const char *const ksu_observer_deps[] = { "throne_tracker" };
+static const char *const ksu_observer_deps[] = { "throne_tracker", "allowlist" };
 
 static const struct ksu_subsystem ksu_observer_subsystem = {
     .name = "observer",

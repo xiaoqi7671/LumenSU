@@ -429,8 +429,12 @@ static int ksu_throne_quiesce(void)
     return 0;
 }
 
+static const char *const ksu_throne_deps[] = { "allowlist" };
+
 static const struct ksu_subsystem ksu_throne_subsystem = {
     .name = "throne_tracker",
+    .deps = ksu_throne_deps,
+    .nr_deps = ARRAY_SIZE(ksu_throne_deps),
     .quiesce = ksu_throne_quiesce,
 };
 static bool ksu_throne_subsystem_registered;

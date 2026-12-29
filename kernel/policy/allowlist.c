@@ -74,6 +74,7 @@ static bool ksu_allowlist_bridge_inflight;
 static bool ksu_allowlist_bridge_running;
 static bool ksu_allowlist_worker_active;
 static bool ksu_allowlist_worker_running;
+static unsigned int ksu_allowlist_active_writers;
 static struct file *ksu_allowlist_dir_file;
 static struct allowlist_bridge ksu_allowlist_bridge;
 static struct delayed_work ksu_allowlist_work;
@@ -302,6 +303,39 @@ static void allowlist_note_persist_locked(void)
     atomic64_inc(&ksu_allowlist_requested_generation);
 }
 
+/*
+ * Every allowlist hash mutation must pass this gate.  Once lifecycle quiesce
+ * starts, no new writer may enter and quiesce waits for already-admitted
+ * writers to finish before it can declare the subsystem drained.  This keeps
+ * the quiesce reversible even if an external caller's own stop path is only
+ * best-effort.
+ */
+static bool allowlist_writer_begin(void)
+{
+    bool allowed = false;
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    if (!ksu_allowlist_quiescing) {
+        ksu_allowlist_active_writers++;
+        allowed = true;
+    }
+    mutex_unlock(&ksu_allowlist_state_lock);
+    return allowed;
+}
+
+static void allowlist_writer_end(void)
+{
+    mutex_lock(&ksu_allowlist_state_lock);
+    if (unlikely(!ksu_allowlist_active_writers)) {
+        pr_err("allowlist: writer_end without active writer\n");
+        mutex_unlock(&ksu_allowlist_state_lock);
+        return;
+    }
+    ksu_allowlist_active_writers--;
+    wake_up_all(&ksu_allowlist_state_wait);
+    mutex_unlock(&ksu_allowlist_state_lock);
+}
+
 static int __ksu_set_app_profile(struct app_profile *profile, bool allow_persist)
 {
     struct app_profile normalized;
@@ -421,7 +455,15 @@ out_unlock:
 
 int ksu_set_app_profile(struct app_profile *profile)
 {
-    return __ksu_set_app_profile(profile, true);
+    int ret;
+
+    if (!allowlist_writer_begin()) {
+        pr_warn("set_app_profile rejected while allowlist is quiescing\n");
+        return -ESHUTDOWN;
+    }
+    ret = __ksu_set_app_profile(profile, true);
+    allowlist_writer_end();
+    return ret;
 }
 
 bool __ksu_is_allow_uid(uid_t uid)
@@ -860,12 +902,18 @@ static unsigned int allowlist_retry_delay_ms_locked(void)
     return delay;
 }
 
+static void allowlist_kick_pending_retry_locked(void)
+{
+    if (ksu_allowlist_worker_active && !ksu_allowlist_worker_running &&
+        cancel_delayed_work(&ksu_allowlist_work))
+        ksu_allowlist_worker_active = false;
+}
+
 static void allowlist_schedule_retry_locked(void)
 {
     unsigned int delay_ms;
 
-    if (ksu_allowlist_quiescing || !ksu_allowlist_wq ||
-        ksu_allowlist_worker_active)
+    if (!ksu_allowlist_wq || ksu_allowlist_worker_active)
         return;
 
     delay_ms = allowlist_retry_delay_ms_locked();
@@ -878,7 +926,7 @@ static void allowlist_schedule_retry_locked(void)
 
 static void allowlist_schedule_locked(void)
 {
-    if (ksu_allowlist_quiescing || !ksu_allowlist_wq)
+    if (!ksu_allowlist_wq)
         return;
     if (atomic64_read(&ksu_allowlist_requested_generation) <=
         ksu_allowlist_persisted_generation)
@@ -911,6 +959,7 @@ static void allowlist_schedule_locked(void)
         if (!try_module_get(THIS_MODULE)) {
             put_task_struct(tsk);
             ksu_allowlist_last_error = -ENODEV;
+            allowlist_schedule_retry_locked();
             return;
         }
 
@@ -940,45 +989,48 @@ static void ksu_allowlist_bridge_cb(struct callback_head *cb)
         container_of(cb, struct allowlist_bridge, cb);
     struct task_struct *task = NULL;
     struct file *dir_fp = NULL;
-    bool quiescing;
-    bool drop_dir = false;
+    const struct cred *saved;
 
     mutex_lock(&ksu_allowlist_state_lock);
     ksu_allowlist_bridge_running = true;
-    quiescing = ksu_allowlist_quiescing;
     mutex_unlock(&ksu_allowlist_state_lock);
 
-    if (!quiescing) {
-        const struct cred *saved = override_creds(ksu_cred);
-
-        dir_fp = filp_open(KERNEL_SU_ALLOWLIST_DIR, O_RDONLY | O_DIRECTORY, 0);
-        revert_creds(saved);
-    }
+    /*
+     * Quiesce keeps the bridge path alive until requested_generation has
+     * actually reached disk.  The writer gate prevents new mutations; this
+     * callback only serves a request that already existed before quiesce.
+     */
+    saved = override_creds(ksu_cred);
+    dir_fp = filp_open(KERNEL_SU_ALLOWLIST_DIR, O_RDONLY | O_DIRECTORY, 0);
+    revert_creds(saved);
 
     mutex_lock(&ksu_allowlist_state_lock);
     ksu_allowlist_bridge_running = false;
     ksu_allowlist_bridge_inflight = false;
     task = bridge->task;
     bridge->task = NULL;
-    if (ksu_allowlist_quiescing) {
-        drop_dir = !IS_ERR_OR_NULL(dir_fp);
-    } else if (IS_ERR_OR_NULL(dir_fp)) {
+    if (IS_ERR_OR_NULL(dir_fp)) {
         int err = IS_ERR(dir_fp) ? PTR_ERR(dir_fp) : -EIO;
 
         ksu_allowlist_last_error = err;
         pr_err("save_allow_list open dir failed: %d\n", err);
-        drop_dir = false;
         dir_fp = NULL;
         allowlist_schedule_retry_locked();
     } else {
-        ksu_allowlist_dir_file = dir_fp;
-        dir_fp = NULL;
-        allowlist_schedule_locked();
+        if (unlikely(ksu_allowlist_dir_file)) {
+            /* Should be impossible: scheduling excludes a second bridge. */
+            pr_err("save_allow_list bridge found unexpected pending dir_file\n");
+            allowlist_schedule_retry_locked();
+        } else {
+            ksu_allowlist_dir_file = dir_fp;
+            dir_fp = NULL;
+            allowlist_schedule_locked();
+        }
     }
     wake_up_all(&ksu_allowlist_state_wait);
     mutex_unlock(&ksu_allowlist_state_lock);
 
-    if (drop_dir)
+    if (dir_fp)
         filp_close(dir_fp, NULL);
     if (task)
         put_task_struct(task);
@@ -998,18 +1050,6 @@ static void ksu_allowlist_worker(struct work_struct *work)
     (void)work;
     mutex_lock(&ksu_allowlist_state_lock);
     ksu_allowlist_worker_running = true;
-    if (ksu_allowlist_quiescing) {
-        dir_file = ksu_allowlist_dir_file;
-        ksu_allowlist_dir_file = NULL;
-        ksu_allowlist_worker_running = false;
-        ksu_allowlist_worker_active = false;
-        wake_up_all(&ksu_allowlist_state_wait);
-        mutex_unlock(&ksu_allowlist_state_lock);
-        if (dir_file)
-            filp_close(dir_file, NULL);
-        return;
-    }
-
     dir_file = ksu_allowlist_dir_file;
     ksu_allowlist_dir_file = NULL;
     if (!dir_file) {
@@ -1027,9 +1067,8 @@ static void ksu_allowlist_worker(struct work_struct *work)
         bool continue_work;
 
         mutex_lock(&ksu_allowlist_state_lock);
-        continue_work = !ksu_allowlist_quiescing &&
-                        atomic64_read(&ksu_allowlist_requested_generation) >
-                            ksu_allowlist_persisted_generation;
+        continue_work = atomic64_read(&ksu_allowlist_requested_generation) >
+                        ksu_allowlist_persisted_generation;
         mutex_unlock(&ksu_allowlist_state_lock);
         if (!continue_work)
             break;
@@ -1043,8 +1082,7 @@ static void ksu_allowlist_worker(struct work_struct *work)
         }
 
         mutex_lock(&ksu_allowlist_state_lock);
-        if (ksu_allowlist_quiescing ||
-            snapshot_gen <= ksu_allowlist_persisted_generation) {
+        if (snapshot_gen <= ksu_allowlist_persisted_generation) {
             mutex_unlock(&ksu_allowlist_state_lock);
             kvfree(snapshot);
             snapshot = NULL;
@@ -1093,7 +1131,8 @@ static void ksu_allowlist_worker(struct work_struct *work)
                (unsigned long long)ksu_allowlist_persisted_generation,
                uncertain);
         allowlist_schedule_retry_locked();
-    } else if (!ksu_allowlist_quiescing) {
+    } else {
+        /* A newer generation may have arrived while the last batch ran. */
         allowlist_schedule_locked();
     }
     wake_up_all(&ksu_allowlist_state_wait);
@@ -1114,7 +1153,7 @@ static void allowlist_ensure_workqueue(void)
     }
 
     mutex_lock(&ksu_allowlist_state_lock);
-    if (!ksu_allowlist_wq && !ksu_allowlist_quiescing) {
+    if (!ksu_allowlist_wq) {
         WRITE_ONCE(ksu_allowlist_wq, wq);
         wq = NULL;
     }
@@ -1125,15 +1164,9 @@ static void allowlist_ensure_workqueue(void)
 
 void ksu_persistent_allow_list(void)
 {
-    mutex_lock(&ksu_allowlist_state_lock);
-    if (ksu_allowlist_quiescing) {
-        mutex_unlock(&ksu_allowlist_state_lock);
-        return;
-    }
-    mutex_unlock(&ksu_allowlist_state_lock);
     allowlist_ensure_workqueue();
     mutex_lock(&ksu_allowlist_state_lock);
-    if (ksu_allowlist_quiescing || !ksu_allowlist_wq) {
+    if (!ksu_allowlist_wq) {
         mutex_unlock(&ksu_allowlist_state_lock);
         return;
     }
@@ -1142,6 +1175,8 @@ void ksu_persistent_allow_list(void)
         mutex_unlock(&ksu_allowlist_state_lock);
         return;
     }
+    /* A new generation must not sit behind an old retry backoff timer. */
+    allowlist_kick_pending_retry_locked();
     allowlist_schedule_locked();
     mutex_unlock(&ksu_allowlist_state_lock);
 }
@@ -1185,10 +1220,16 @@ void ksu_load_allow_list()
     u32 version;
     size_t app_profile_size;
 
+    if (!allowlist_writer_begin()) {
+        pr_warn("load_allow_list rejected while allowlist is quiescing\n");
+        return;
+    }
+
     // load allowlist now!
     fp = filp_open(KERNEL_SU_ALLOWLIST, O_RDONLY, 0);
     if (IS_ERR(fp)) {
         pr_err("load_allow_list open file failed: %ld\n", PTR_ERR(fp));
+        allowlist_writer_end();
         return;
     }
 
@@ -1237,10 +1278,12 @@ void ksu_load_allow_list()
         mutex_unlock(&ksu_uid_policy_mutex);
         ksu_persistent_allow_list();
     }
+    allowlist_writer_end();
     return;
 
 exit:
     filp_close(fp, 0);
+    allowlist_writer_end();
 }
 
 void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data)
@@ -1251,6 +1294,11 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data
 
     if (!ksu_boot_completed) {
         pr_info("boot not completed, skip prune\n");
+        return;
+    }
+
+    if (!allowlist_writer_begin()) {
+        pr_warn("prune_allowlist rejected while allowlist is quiescing\n");
         return;
     }
 
@@ -1278,12 +1326,18 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data
         ksu_uid_policy_notify();
         ksu_persistent_allow_list();
     }
+    allowlist_writer_end();
 }
 
 static bool allowlist_drained_locked(void)
 {
-    return !ksu_allowlist_bridge_inflight && !ksu_allowlist_worker_active &&
-           !ksu_allowlist_worker_running && !ksu_allowlist_dir_file;
+    return !ksu_allowlist_active_writers &&
+           !ksu_allowlist_bridge_inflight && !ksu_allowlist_bridge_running &&
+           !ksu_allowlist_worker_active && !ksu_allowlist_worker_running &&
+           !ksu_allowlist_dir_file &&
+           atomic64_read(&ksu_allowlist_requested_generation) ==
+               ksu_allowlist_persisted_generation &&
+           !ksu_allowlist_state_uncertain;
 }
 
 static bool allowlist_quiesce_drained(void)
@@ -1299,27 +1353,37 @@ static bool allowlist_quiesce_drained(void)
 static int ksu_allowlist_quiesce(void)
 {
     unsigned long deadline;
-    struct file *leftover_dir = NULL;
-
-    mutex_lock(&ksu_allowlist_state_lock);
-    ksu_allowlist_quiescing = true;
+    u64 requested, persisted;
 
     /*
-     * A delayed retry timer may still be pending. Cancel it synchronously only
-     * for the timer case; a running worker is detected by worker_running and
-     * must finish its in-flight I/O before it can exit.
+     * The workqueue may still be missing only after an allocation failure.
+     * Quiesce must drain dirty data, so make one bounded lazy allocation
+     * attempt before entering the drain loop.
      */
-    if (ksu_allowlist_worker_active && !ksu_allowlist_worker_running) {
-        if (cancel_delayed_work(&ksu_allowlist_work))
-            ksu_allowlist_worker_active = false;
-    }
-    leftover_dir = ksu_allowlist_dir_file;
-    ksu_allowlist_dir_file = NULL;
+    allowlist_ensure_workqueue();
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    /*
+     * quiescing is the writer admission gate, not a cancellation flag:
+     * already admitted writers, the PID 1 bridge, the worker and pending
+     * retries must all continue until requested_generation has been persisted.
+     * Cancel a pending delayed retry slot (not a running worker) so drain does
+     * not unnecessarily wait for the full exponential backoff; any still-dirty
+     * generation is then immediately rescheduled.
+     */
+    ksu_allowlist_quiescing = true;
+    allowlist_kick_pending_retry_locked();
+    /*
+     * Forced drain starts a fresh bounded backoff sequence; a previous high
+     * retry count must not make a transient error exhaust the 10s drain
+     * window.  Failure still keeps dirty state and rolls back on timeout.
+     */
+    if (atomic64_read(&ksu_allowlist_requested_generation) >
+        ksu_allowlist_persisted_generation)
+        ksu_allowlist_retry_attempt = 0;
+    allowlist_schedule_locked();
     wake_up_all(&ksu_allowlist_state_wait);
     mutex_unlock(&ksu_allowlist_state_lock);
-
-    if (leftover_dir)
-        filp_close(leftover_dir, NULL);
 
     deadline = jiffies + msecs_to_jiffies(KSU_ALLOWLIST_QUIESCE_TIMEOUT_MS);
     while (!allowlist_quiesce_drained()) {
@@ -1331,19 +1395,35 @@ static int ksu_allowlist_quiesce(void)
                            allowlist_quiesce_drained(), remaining);
     }
 
-    if (allowlist_quiesce_drained())
+    if (allowlist_quiesce_drained()) {
+        requested = atomic64_read(&ksu_allowlist_requested_generation);
+        mutex_lock(&ksu_allowlist_state_lock);
+        persisted = ksu_allowlist_persisted_generation;
+        mutex_unlock(&ksu_allowlist_state_lock);
+        pr_info("allowlist: quiesced and drained (requested=%llu persisted=%llu)\n",
+                (unsigned long long)requested,
+                (unsigned long long)persisted);
         return 0;
+    }
 
     mutex_lock(&ksu_allowlist_state_lock);
-    pr_emerg("allowlist: refusing quiesce: bridge_inflight=%d bridge_running=%d worker_active=%d worker_running=%d dir_file=%d uncertain=%d\n",
+    requested = atomic64_read(&ksu_allowlist_requested_generation);
+    persisted = ksu_allowlist_persisted_generation;
+    pr_emerg("allowlist: refusing quiesce: requested=%llu persisted=%llu active_writers=%u bridge_inflight=%d bridge_running=%d worker_active=%d worker_running=%d dir_file=%d uncertain=%d\n",
+             (unsigned long long)requested,
+             (unsigned long long)persisted,
+             ksu_allowlist_active_writers,
              ksu_allowlist_bridge_inflight, ksu_allowlist_bridge_running,
              ksu_allowlist_worker_active, ksu_allowlist_worker_running,
              ksu_allowlist_dir_file != NULL, ksu_allowlist_state_uncertain);
+    /*
+     * A refused quiesce keeps the module resident.  Reopen the writer gate
+     * and reschedule any dirty generation so normal persistence resumes
+     * instead of discarding the last updates or leaving the feature stopped.
+     */
     ksu_allowlist_quiescing = false;
-    /* If the timed-out bridge or worker already dropped its request while
-     * quiescing was set, dirty data must be rescheduled now that the loaded
-     * module keeps serving. */
     allowlist_schedule_locked();
+    wake_up_all(&ksu_allowlist_state_wait);
     mutex_unlock(&ksu_allowlist_state_lock);
     return -EBUSY;
 }
