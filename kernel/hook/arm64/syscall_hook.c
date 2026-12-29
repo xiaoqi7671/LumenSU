@@ -275,6 +275,22 @@ int __init ksu_syscall_hook_init(void)
  * sys_call_table, refuse quiesce and keep the module reference alive.  This is
  * deliberate fail-closed behavior, not a claim that unload is safe.
  */
+int ksu_syscall_hook_precheck(void)
+{
+    bool busy;
+
+    if (ksu_syscall_quiesced)
+        return 0;
+    mutex_lock(&hooked_entries_lock);
+    busy = hooked_count > 0 || ksu_dispatcher_nr >= 0;
+    mutex_unlock(&hooked_entries_lock);
+    if (busy) {
+        pr_emerg("syscall_hook: refusing quiesce: static sys_call_table callbacks cannot cover the pre-entry window; keeping module and routing alive\n");
+        return -EOPNOTSUPP;
+    }
+    return 0;
+}
+
 int ksu_syscall_hook_quiesce(void)
 {
     bool busy;
@@ -295,6 +311,17 @@ int ksu_syscall_hook_quiesce(void)
     mutex_unlock(&hooked_entries_lock);
 
     pr_info("syscall_hook: quiesced with no published sys_call_table callbacks\n");
+    return 0;
+}
+
+int ksu_syscall_hook_resume(void)
+{
+    if (ksu_syscall_quiesced) {
+        mutex_lock(&hooked_entries_lock);
+        ksu_syscall_quiesced = false;
+        mutex_unlock(&hooked_entries_lock);
+        pr_info("syscall_hook: resumed routing table admission\n");
+    }
     return 0;
 }
 

@@ -26,6 +26,13 @@ enum ksu_lifecycle_state {
     KSU_LIFECYCLE_QUIESCE_FAILED,
     KSU_LIFECYCLE_QUIESCED,
     KSU_LIFECYCLE_RELEASING,
+    /* Quiesce failed and lifecycle is rolling already-quiesced subsystems
+     * back to RUNNING. */
+    KSU_LIFECYCLE_ROLLING_BACK,
+    /* A quiesce failed and at least one resume callback failed.  The module
+     * remains loaded with the long-term reference held; it is unsafe to retry
+     * unload or claim that all services are running. */
+    KSU_LIFECYCLE_ROLLBACK_FAILED,
 };
 
 enum ksu_subsystem_state {
@@ -35,6 +42,7 @@ enum ksu_subsystem_state {
     KSU_SUBSYSTEM_QUIESCED,
     KSU_SUBSYSTEM_FAILED,
     KSU_SUBSYSTEM_RELEASED,
+    KSU_SUBSYSTEM_ROLLING_BACK,
 };
 
 struct ksu_lifecycle_status {
@@ -52,8 +60,15 @@ struct ksu_subsystem {
     const char *const *deps;
     unsigned int nr_deps;
     /* Must be idempotent and resumable: retry after a failure continues from
-     * saved slot/original/gate state. */
+     * saved slot/original/gate state.  A failed quiesce may have partially
+     * stopped the subsystem; lifecycle calls resume() on the failed subsystem
+     * itself and then on every previously quiesced subsystem in reverse
+     * quiesce order. */
     int (*quiesce)(void);
+    /* Mandatory rollback callback.  Must restore every hook, work item, gate
+     * and handler that quiesce() removed, be idempotent, and return an error
+     * if it cannot prove the subsystem is fully running again. */
+    int (*resume)(void);
     /* Only called after every registered subsystem returned 0 from quiesce. */
     void (*release)(void);
 };

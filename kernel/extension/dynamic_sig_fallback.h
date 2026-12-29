@@ -11,6 +11,7 @@
 /* Statically compiled fallback; no function pointer or static key. */
 bool ksu_sig_fallback_run(struct list_head *uid_data);
 void ksu_sig_fallback_unregister(void);
+void ksu_sig_fallback_resume(void);
 bool ksu_sig_fallback_registered(void);
 
 void __init ksu_sig_fallback_init(void);

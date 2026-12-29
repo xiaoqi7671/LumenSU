@@ -4,6 +4,7 @@
 #include <linux/types.h>
 
 bool ksu_sulog_is_enabled(void);
+bool ksu_sulog_is_quiescing(void);
 void ksu_sulog_init(void);
 void ksu_sulog_exit(void);
 

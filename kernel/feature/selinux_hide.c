@@ -1,3 +1,4 @@
+#include <linux/kernel.h>
 // SPDX-License-Identifier: GPL-3.0-only
 /*
  * LumenSU built-in SELinux hiding (method B, GKI 5.10–6.18).
@@ -629,6 +630,12 @@ static struct kprobe sh_write_probes[] = {
 static bool sh_write_probe_ok[ARRAY_SIZE(sh_write_probes)];
 static bool sh_probes_installed;
 static bool sh_subsystem_registered;
+static bool sh_handler_registered;
+static bool sh_quiesce_active;
+static bool sh_saved_enabled;
+static bool sh_saved_running;
+static bool sh_saved_probes;
+static bool sh_saved_handler;
 
 static struct kretprobe sh_access_rp = {
     .kp.symbol_name = "sel_write_access",
@@ -828,17 +835,68 @@ void ksu_selinux_hide_drop_backup_if_unused(void)
 {
 }
 
+static const char *const ksu_selinux_hide_deps[] = { "feature" };
+
 static int ksu_selinux_hide_quiesce(void)
 {
     int ret;
+    int ur;
+
+    mutex_lock(&sh_mutex);
+    if (!sh_quiesce_active) {
+        sh_saved_enabled = sh_enabled;
+        sh_saved_running = sh_running;
+        sh_saved_probes = sh_probes_installed;
+        sh_saved_handler = sh_handler_registered;
+        sh_quiesce_active = true;
+    }
+    mutex_unlock(&sh_mutex);
+
+    /* Serialize with feature_set first (feature_mutex -> sh_mutex) without
+     * holding sh_mutex in the opposite order. */
+    if (sh_handler_registered) {
+        ur = ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
+        if (ur && ur != -ENOENT)
+            return ur;
+        sh_handler_registered = false;
+    }
 
     mutex_lock(&sh_mutex);
     ret = sh_disable_locked();
     mutex_unlock(&sh_mutex);
     if (ret)
         return ret;
+    return 0;
+}
 
-    ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
+static int ksu_selinux_hide_resume(void)
+{
+    int ret = 0;
+
+    if (!sh_quiesce_active)
+        return 0;
+
+    mutex_lock(&sh_mutex);
+    if (sh_saved_enabled || sh_saved_running)
+        ret = sh_enable_locked();
+    else if (sh_saved_probes)
+        ret = sh_register_probes();
+    mutex_unlock(&sh_mutex);
+    if (ret) {
+        pr_emerg("selinux_hide: failed to restore live hooks: %d\n", ret);
+        return ret;
+    }
+
+    if (sh_saved_handler && !sh_handler_registered) {
+        ret = ksu_register_feature_handler(&selinux_hide_handler);
+        if (ret) {
+            pr_emerg("selinux_hide: failed to restore feature handler: %d\n", ret);
+            return ret;
+        }
+        sh_handler_registered = true;
+    }
+    sh_quiesce_active = false;
+    pr_info("selinux_hide: resumed hooks/feature entry\n");
     return 0;
 }
 
@@ -849,7 +907,10 @@ static void ksu_selinux_hide_release(void)
 
 static const struct ksu_subsystem ksu_selinux_hide_subsystem = {
     .name = "selinux_hide",
+    .deps = ksu_selinux_hide_deps,
+    .nr_deps = ARRAY_SIZE(ksu_selinux_hide_deps),
     .quiesce = ksu_selinux_hide_quiesce,
+    .resume = ksu_selinux_hide_resume,
     .release = ksu_selinux_hide_release,
 };
 
@@ -868,6 +929,7 @@ void __init ksu_selinux_hide_init(void)
     }
 
     ret = ksu_register_feature_handler(&selinux_hide_handler);
+    sh_handler_registered = (ret == 0);
     pr_info("selinux_hide: feature handler register: %d\n", ret);
 }
 

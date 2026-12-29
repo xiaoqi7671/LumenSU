@@ -51,6 +51,20 @@ static int ksu_preinit_quiesce(void)
     return 0;
 }
 
+static int ksu_preinit_resume(void)
+{
+    struct file *file;
+
+    if (READ_ONCE(ksu_preinit_file))
+        return 0;
+    file = xchg(&ksu_preinit_detached_file, NULL);
+    if (file) {
+        WRITE_ONCE(ksu_preinit_file, file);
+        pr_info("preinit: runner reattached during lifecycle rollback\n");
+    }
+    return 0;
+}
+
 static void ksu_preinit_release_stage(void)
 {
     struct file *file = xchg(&ksu_preinit_detached_file, NULL);
@@ -63,6 +77,7 @@ static void ksu_preinit_release_stage(void)
 static const struct ksu_subsystem ksu_preinit_subsystem = {
     .name = "preinit",
     .quiesce = ksu_preinit_quiesce,
+    .resume = ksu_preinit_resume,
     .release = ksu_preinit_release_stage,
 };
 static bool ksu_preinit_subsystem_registered;

@@ -38,6 +38,7 @@ static DEFINE_SPINLOCK(ksu_supercall_tw_lock);
 static bool ksu_supercall_accepting = true;
 static bool ksu_supercall_quiescing;
 static bool ksu_supercall_reboot_registered;
+static bool ksu_supercall_resume_kprobe;
 static bool ksu_supercall_subsystem_registered;
 
 static int anon_ksu_release(struct inode *inode, struct file *filp)
@@ -226,7 +227,39 @@ static int ksu_supercall_quiesce(void)
         /* unregister_kprobe() synchronizes with any in-flight handler. */
         unregister_kprobe(&reboot_kp);
         ksu_supercall_reboot_registered = false;
+        ksu_supercall_resume_kprobe = true;
     }
+    return 0;
+}
+
+static int ksu_supercall_resume(void)
+{
+    unsigned long flags;
+    bool need_kprobe;
+    int rc;
+
+    spin_lock_irqsave(&ksu_supercall_tw_lock, flags);
+    need_kprobe = ksu_supercall_resume_kprobe;
+    spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
+
+    if (need_kprobe) {
+        rc = register_kprobe(&reboot_kp);
+        if (rc) {
+            pr_emerg("supercall: failed to restore reboot kprobe: %d\n", rc);
+            return rc;
+        }
+        spin_lock_irqsave(&ksu_supercall_tw_lock, flags);
+        ksu_supercall_reboot_registered = true;
+        ksu_supercall_resume_kprobe = false;
+        spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
+    }
+
+    spin_lock_irqsave(&ksu_supercall_tw_lock, flags);
+    WRITE_ONCE(ksu_supercall_accepting, true);
+    WRITE_ONCE(ksu_supercall_quiescing, false);
+    spin_unlock_irqrestore(&ksu_supercall_tw_lock, flags);
+    smp_mb();
+    pr_info("supercall: resumed ioctl/task_work admission\n");
     return 0;
 }
 
@@ -241,13 +274,17 @@ static void ksu_supercall_release_state(void)
  * both allowlist and throne_tracker so lifecycle stops supercall before either
  * provider enters quiesce.
  */
-static const char *const ksu_supercall_deps[] = { "allowlist", "throne_tracker" };
+static const char *const ksu_supercall_deps[] = {
+    "allowlist", "feature", "extension", "sulog", "selinux_hide",
+    "avc_spoof", "file_wrapper", "throne_tracker",
+};
 
 static const struct ksu_subsystem ksu_supercall_subsystem = {
     .name = "supercall",
     .deps = ksu_supercall_deps,
     .nr_deps = ARRAY_SIZE(ksu_supercall_deps),
     .quiesce = ksu_supercall_quiesce,
+    .resume = ksu_supercall_resume,
     .release = ksu_supercall_release_state,
 };
 

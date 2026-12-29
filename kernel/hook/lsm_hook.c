@@ -480,18 +480,33 @@ static int ksu_lsm_quiesce(void)
      * hooks can still be removed before a retry.
      */
     mutex_lock(&ksu_lsm_hook_lock);
-    ksu_lsm_quiescing = true;
     if (ksu_lsm_hook_count != 0) {
+        /* Do not leave the sticky flag set on a refused quiesce; the
+         * subsystem is still running and must stay usable after rollback. */
         pr_err("lsm_hook: refusing unload with %d tracked hooks\n", ksu_lsm_hook_count);
         ret = -EOPNOTSUPP;
+    } else {
+        ksu_lsm_quiescing = true;
     }
     mutex_unlock(&ksu_lsm_hook_lock);
     return ret;
 }
 
+static int ksu_lsm_resume(void)
+{
+    mutex_lock(&ksu_lsm_hook_lock);
+    if (ksu_lsm_quiescing) {
+        ksu_lsm_quiescing = false;
+        pr_info("lsm_hook: resumed hook registration\n");
+    }
+    mutex_unlock(&ksu_lsm_hook_lock);
+    return 0;
+}
+
 static const struct ksu_subsystem ksu_lsm_subsystem = {
     .name = "lsm_hook",
     .quiesce = ksu_lsm_quiesce,
+    .resume = ksu_lsm_resume,
 };
 
 void __init ksu_lsm_hook_init(void)

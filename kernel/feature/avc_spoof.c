@@ -1,7 +1,9 @@
+#include <linux/kernel.h>
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Adapted from KOWX712/KernelSU avc spoofing (GPL-2.0-only). */
 #include <linux/security.h>
 #include <linux/atomic.h>
+#include <linux/errno.h>
 #include <linux/version.h>
 #include <linux/string.h>
 
@@ -145,13 +147,13 @@ void ksu_avc_spoof_disable(void)
         pr_err("avc_spoof: disable failed: %d\n", ret);
 }
 
-void ksu_avc_spoof_enable(void)
+static int avc_spoof_enable_internal(void)
 {
     int ret = get_avc_sids();
 
     if (ret) {
         pr_info("avc_spoof: SID resolution failed: %d\n", ret);
-        return;
+        return ret;
     }
 
 #ifdef CONFIG_KPROBES
@@ -161,14 +163,24 @@ void ksu_avc_spoof_enable(void)
         if (!slow_avc_audit_kp) {
             atomic_set(&disable_spoof, 1);
             pr_err("avc_spoof: failed to register slow_avc_audit kprobe\n");
-            return;
+            return -ENOMEM;
         }
     }
     atomic_set(&disable_spoof, 0);
     pr_info("avc_spoof: slow_avc_audit spoofing enabled\n");
+    return 0;
 #else
     pr_err("avc_spoof: CONFIG_KPROBES is disabled\n");
+    return -EOPNOTSUPP;
 #endif
+}
+
+void ksu_avc_spoof_enable(void)
+{
+    int ret = avc_spoof_enable_internal();
+
+    if (ret)
+        pr_info("avc_spoof: enable failed: %d\n", ret);
 }
 
 static int avc_spoof_feature_get(u64 *value)
@@ -212,28 +224,83 @@ void ksu_avc_spoof_late_init(void)
         ksu_avc_spoof_enable();
 }
 
+static bool avc_quiesce_active;
+static bool avc_saved_probe_active;
+static bool avc_saved_registered;
+static int avc_saved_disable;
+static const char *const ksu_avc_deps[] = { "feature" };
+
 static int ksu_avc_quiesce(void)
 {
     int ret = 0;
+    int ur;
+
+    if (!avc_quiesce_active) {
+        avc_saved_registered = avc_spoof_registered;
+        avc_saved_disable = atomic_read(&disable_spoof);
+#ifdef CONFIG_KPROBES
+        avc_saved_probe_active = slow_avc_audit_kp != NULL;
+#else
+        avc_saved_probe_active = false;
+#endif
+        avc_quiesce_active = true;
+    }
+
+    /* Close the feature entry first without holding its mutex in reverse
+     * order; feature_set holds feature_mutex while calling avc handlers. */
+    if (avc_spoof_registered) {
+        ur = ksu_unregister_feature_handler(KSU_FEATURE_AVC_SPOOF);
+        if (ur && ur != -ENOENT)
+            return ur;
+        avc_spoof_registered = false;
+    }
 
 #ifndef CONFIG_KPROBES
     return 0;
+#else
+    ret = avc_spoof_disable_internal();
+    return ret;
 #endif
-    if (ksu_avc_spoof_enabled) {
-        ret = avc_spoof_disable_internal();
+}
+
+static int ksu_avc_resume(void)
+{
+    int ret = 0;
+
+    if (!avc_quiesce_active)
+        return 0;
+#ifdef CONFIG_KPROBES
+    if (avc_saved_probe_active) {
+        ret = avc_spoof_enable_internal();
         if (ret)
             return ret;
+    } else {
+        atomic_set(&disable_spoof, avc_saved_disable);
     }
-    if (avc_spoof_registered) {
-        ksu_unregister_feature_handler(KSU_FEATURE_AVC_SPOOF);
-        avc_spoof_registered = false;
+#else
+    if (avc_saved_probe_active)
+        return -EOPNOTSUPP;
+    atomic_set(&disable_spoof, avc_saved_disable);
+#endif
+    if (avc_saved_registered && !avc_spoof_registered) {
+        ret = ksu_register_feature_handler(&avc_spoof_handler);
+        if (ret) {
+            pr_emerg("avc_spoof: failed to restore feature handler: %d\n", ret);
+            return ret;
+        }
+        avc_spoof_registered = true;
     }
+    avc_quiesce_active = false;
+    pr_info("avc_spoof: resumed feature/probe state\n");
     return 0;
 }
 
 static const struct ksu_subsystem ksu_avc_subsystem = {
     .name = "avc_spoof",
+    .deps = ksu_avc_deps,
+    .nr_deps = ARRAY_SIZE(ksu_avc_deps),
     .quiesce = ksu_avc_quiesce,
+    .resume = ksu_avc_resume,
 };
 
 void __init ksu_avc_spoof_init(void)

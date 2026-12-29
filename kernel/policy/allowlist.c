@@ -1428,11 +1428,29 @@ static int ksu_allowlist_quiesce(void)
     return -EBUSY;
 }
 
+static int ksu_allowlist_resume(void)
+{
+    mutex_lock(&ksu_allowlist_state_lock);
+    if (ksu_allowlist_quiescing) {
+        ksu_allowlist_quiescing = false;
+        if (atomic64_read(&ksu_allowlist_requested_generation) >
+            ksu_allowlist_persisted_generation) {
+            ksu_allowlist_retry_attempt = 0;
+            allowlist_schedule_locked();
+        }
+        wake_up_all(&ksu_allowlist_state_wait);
+        pr_info("allowlist: resumed writer admission and persistence service\n");
+    }
+    mutex_unlock(&ksu_allowlist_state_lock);
+    return 0;
+}
+
 void ksu_allowlist_exit(void);
 
 static const struct ksu_subsystem ksu_allowlist_subsystem = {
     .name = "allowlist",
     .quiesce = ksu_allowlist_quiesce,
+    .resume = ksu_allowlist_resume,
     .release = ksu_allowlist_exit,
 };
 

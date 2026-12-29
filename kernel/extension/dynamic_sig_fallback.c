@@ -232,10 +232,15 @@ bool ksu_sig_fallback_registered(void)
     return READ_ONCE(ksu_sig_fallback_enabled);
 }
 
-void __init ksu_sig_fallback_init(void)
+void ksu_sig_fallback_resume(void)
 {
     WRITE_ONCE(ksu_sig_fallback_enabled, true);
     pr_info("sig_fallback: registered\n");
+}
+
+void __init ksu_sig_fallback_init(void)
+{
+    ksu_sig_fallback_resume();
 }
 
 void __exit ksu_sig_fallback_exit(void)

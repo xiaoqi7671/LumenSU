@@ -9,9 +9,11 @@
 #include <linux/string.h>
 
 static const struct ksu_feature_handler *feature_handlers[KSU_FEATURE_MAX];
+static const struct ksu_feature_handler *feature_saved_handlers[KSU_FEATURE_MAX];
 
 static DEFINE_MUTEX(feature_mutex);
 static bool ksu_feature_quiescing;
+static bool ksu_feature_quiesced;
 static bool ksu_feature_subsystem_registered;
 
 static const char *const feature_names[KSU_FEATURE_MAX] = {
@@ -297,10 +299,33 @@ static int ksu_feature_quiesce(void)
      * any new call from reaching a module handler.
      */
     mutex_lock(&feature_mutex);
+    if (!ksu_feature_quiesced) {
+        for (i = 0; i < KSU_FEATURE_MAX; i++) {
+            feature_saved_handlers[i] = feature_handlers[i];
+            feature_handlers[i] = NULL;
+        }
+        ksu_feature_quiesced = true;
+    }
     ksu_feature_quiescing = true;
-    for (i = 0; i < KSU_FEATURE_MAX; i++)
-        feature_handlers[i] = NULL;
     mutex_unlock(&feature_mutex);
+    return 0;
+}
+
+static int ksu_feature_resume(void)
+{
+    unsigned int i;
+
+    mutex_lock(&feature_mutex);
+    if (ksu_feature_quiesced) {
+        for (i = 0; i < KSU_FEATURE_MAX; i++) {
+            feature_handlers[i] = feature_saved_handlers[i];
+            feature_saved_handlers[i] = NULL;
+        }
+        ksu_feature_quiesced = false;
+    }
+    ksu_feature_quiescing = false;
+    mutex_unlock(&feature_mutex);
+    pr_info("feature: resumed feature handler table\n");
     return 0;
 }
 
@@ -309,6 +334,7 @@ void ksu_feature_exit(void);
 static const struct ksu_subsystem ksu_feature_subsystem = {
     .name = "feature",
     .quiesce = ksu_feature_quiesce,
+    .resume = ksu_feature_resume,
     .release = ksu_feature_exit,
 };
 
