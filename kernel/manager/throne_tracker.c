@@ -415,8 +415,15 @@ out_revert_cred:
     mutex_unlock(&throne_tracker_mutex);
 }
 
+static bool throne_quiesce_active;
+static bool throne_saved_sig_fallback;
+
 static int ksu_throne_quiesce(void)
 {
+    if (!throne_quiesce_active) {
+        throne_saved_sig_fallback = ksu_sig_fallback_registered();
+        throne_quiesce_active = true;
+    }
     ksu_sig_fallback_unregister();
     /*
      * Wait for any track_throne() that may have entered the signature
@@ -429,9 +436,25 @@ static int ksu_throne_quiesce(void)
     return 0;
 }
 
+static int ksu_throne_resume(void)
+{
+    if (!throne_quiesce_active)
+        return 0;
+    if (throne_saved_sig_fallback && !ksu_sig_fallback_registered())
+        ksu_sig_fallback_resume();
+    throne_quiesce_active = false;
+    pr_info("throne_tracker: resumed signature fallback state\n");
+    return 0;
+}
+
+static const char *const ksu_throne_deps[] = { "allowlist" };
+
 static const struct ksu_subsystem ksu_throne_subsystem = {
     .name = "throne_tracker",
+    .deps = ksu_throne_deps,
+    .nr_deps = ARRAY_SIZE(ksu_throne_deps),
     .quiesce = ksu_throne_quiesce,
+    .resume = ksu_throne_resume,
 };
 static bool ksu_throne_subsystem_registered;
 

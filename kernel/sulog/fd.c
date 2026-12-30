@@ -6,7 +6,9 @@
 #include <linux/mutex.h>
 #include <linux/poll.h>
 #include <linux/sched.h>
+#include <linux/errno.h>
 
+#include "feature/sulog.h"
 #include "infra/event_queue.h"
 #include "klog.h" // IWYU pragma: keep
 #include "sulog/event.h"
@@ -47,7 +49,15 @@ int ksu_install_sulog_fd(void)
     struct file *filp;
     int fd;
 
+    if (ksu_sulog_is_quiescing())
+        return -ESHUTDOWN;
+
     mutex_lock(&ksu_sulog_fd_lock);
+
+    if (ksu_sulog_is_quiescing()) {
+        fd = -ESHUTDOWN;
+        goto out_unlock;
+    }
 
     if (ksu_sulog_fd_active) {
         fd = -EBUSY;

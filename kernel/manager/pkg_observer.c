@@ -311,13 +311,35 @@ static int ksu_observer_quiesce(void)
     return -EOPNOTSUPP;
 }
 
-static const char *const ksu_observer_deps[] = { "throne_tracker" };
+static int ksu_observer_resume(void)
+{
+    bool reschedule = false;
+
+    mutex_lock(&ksu_observer_lock);
+    mutex_lock(&ksu_observer_tw_lock);
+    if (ksu_observer_exiting) {
+        ksu_observer_exiting = false;
+        reschedule = ksu_observer_had_failure &&
+                     ksu_observer_retries < KSU_OBSERVER_MAX_RETRIES;
+    }
+    mutex_unlock(&ksu_observer_tw_lock);
+    mutex_unlock(&ksu_observer_lock);
+
+    if (reschedule) {
+        schedule_delayed_work(&ksu_observer_retry_work, KSU_OBSERVER_RETRY_DELAY);
+        pr_info("observer: resumed pending retry work\n");
+    }
+    return 0;
+}
+
+static const char *const ksu_observer_deps[] = { "throne_tracker", "allowlist" };
 
 static const struct ksu_subsystem ksu_observer_subsystem = {
     .name = "observer",
     .deps = ksu_observer_deps,
     .nr_deps = ARRAY_SIZE(ksu_observer_deps),
     .quiesce = ksu_observer_quiesce,
+    .resume = ksu_observer_resume,
 };
 
 static int ksu_observer_register_subsystem(void)

@@ -189,8 +189,8 @@ python3 tools/verify_cfi_data.py
   - 正式发布构建入口（正式版本 Tag `v*` push 或手动 `workflow_dispatch`，仅允许 `main` 或 `refs/tags/vX.Y.Z`，没有任何可跳过 CFI 的输入）；`release-signing` Environment 另有限定 `main` 与 `v*` Tag 的部署保护规则。
   - `package-release` 依赖准备流程全部成功（9/9 LKM、9/9 CFI PASS、Manager 单测），下载已构建的
     9 个 LKM，使用 `release-signing` Environment 中的正式签名凭据；通过共享的
-    `.github/actions/package-lumen` 只打包一次 ksud 与 Manager APK，拆分四个 ABI、v2-only
-    重签并对四个 ABI 调用 `tools/verify_bundle.py` 检查签名、包名、版本、内嵌 ksud 与独立
+    `.github/actions/package-lumen` 只打包一次 ARM64 ksud 与 Manager APK（当前正式范围仅 ARM64），
+    v2-only 重签并调用 `tools/verify_bundle.py` 检查签名、包名、版本、内嵌 ksud 与独立
     ksud 一致性，以及 9 个 LKM 中的 package/version/签名哈希。
 - `.github/workflows/test-build.yml`
   - 手动测试构建入口，复用同一套 `build.yml` 和 `.github/actions/package-lumen`。
@@ -221,4 +221,4 @@ python3 tools/verify_cfi_data.py
 
 `tools/verify_bundle.py` 同时镜像内核 v2 parser 和 ksud parser，并对 APK 运行
 `aapt2 dump badging`、解包校验内嵌 ksud ELF 架构/版本/包名，以及校验全部 `kernelsu.ko`
-中的版本、包名和签名哈希。CI 中四个 ABI 都必须通过。
+中的版本、包名和签名哈希。CI 中当前 ARM64 打包 ABI 必须通过；`x86_64`、`riscv64` 和 ARM32 暂不构建。

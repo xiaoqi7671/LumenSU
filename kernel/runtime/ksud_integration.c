@@ -205,6 +205,10 @@ static DEFINE_MUTEX(ksud_input_lock);
 static DEFINE_SPINLOCK(ksud_stop_lock);
 static bool ksud_quiescing;
 static bool input_hook_stopped;
+static bool ksud_quiesce_active;
+static bool ksud_resume_input_hook;
+static bool ksud_resume_read_hook;
+static bool ksud_resume_fstat_hook;
 static ssize_t ksu_rc_pos = 0;
 const size_t ksu_rc_len = sizeof(KERNEL_SU_RC) - 1;
 
@@ -687,6 +691,13 @@ static void do_stop_input_hook(struct work_struct *work)
     if (input_event_registered) {
         unregister_kprobe(&input_event_kp);
         input_event_registered = false;
+        /*
+         * This is a runtime permanent stop request, not a lifecycle quiesce.
+         * Do not set ksud_resume_input_hook here: if a lifecycle quiesce
+         * drains this work item while rolling back, it must restore only
+         * resources that the quiesce itself removed, not resurrect a hook
+         * that the runtime intentionally stopped.
+         */
     }
     mutex_unlock(&ksud_input_lock);
 }
@@ -741,6 +752,12 @@ static int ksu_ksud_quiesce(void)
     spin_lock_irqsave(&ksud_stop_lock, flags);
     ksud_quiescing = true;
     spin_unlock_irqrestore(&ksud_stop_lock, flags);
+    if (!ksud_quiesce_active) {
+        ksud_resume_input_hook = false;
+        ksud_resume_read_hook = false;
+        ksud_resume_fstat_hook = false;
+        ksud_quiesce_active = true;
+    }
 
     if (!READ_ONCE(ksud_subsystem_init_done))
         return 0;
@@ -754,8 +771,19 @@ static int ksu_ksud_quiesce(void)
      *    unregister_kprobe() synchronizes with any in-flight handler. */
     mutex_lock(&ksud_input_lock);
     if (input_event_registered) {
+        bool stopped_runtime = READ_ONCE(input_hook_stopped);
+
         unregister_kprobe(&input_event_kp);
         input_event_registered = false;
+        /*
+         * Record only a kprobe actually removed by this quiesce pass, and
+         * only when it was not already permanently stopped at runtime.  If
+         * cancel_work_sync() cancelled a pending runtime-stop work item, the
+         * request still stands: unregister it here but never resurrect it on
+         * rollback/resume.
+         */
+        if (!stopped_runtime)
+            ksud_resume_input_hook = true;
     }
     mutex_unlock(&ksud_input_lock);
 
@@ -774,15 +802,68 @@ static int ksu_ksud_quiesce(void)
      * tracking entry was kept, so quiesce must fail and stay retryable.
      */
     ret = ksu_syscall_table_unhook(__NR_read);
-    if (ret && ret != -ENOENT) {
+    if (ret == 0) {
+        ksud_resume_read_hook = true;
+    } else if (ret == -ENOENT) {
+        /* Already absent (normally never hooked, or removed by an earlier
+         * quiesce pass).  Preserve any prior resume flag so repeated quiesce
+         * before resume stays idempotent and does not lose restoration. */
+    } else {
+        /* The slot still references module text; it remains active and the
+         * module stays resident.  Resume must not install a duplicate hook. */
         pr_err("ksud: unhook __NR_read failed: %d\n", ret);
         return ret;
     }
     ret = ksu_syscall_table_unhook(__NR_fstat);
-    if (ret && ret != -ENOENT) {
+    if (ret == 0) {
+        ksud_resume_fstat_hook = true;
+    } else if (ret == -ENOENT) {
+        /* Preserve the earlier pass's resume state; see __NR_read above. */
+    } else {
         pr_err("ksud: unhook __NR_fstat failed: %d\n", ret);
         return ret;
     }
+    return 0;
+}
+
+static int ksu_ksud_resume(void)
+{
+    unsigned long flags;
+    int ret;
+
+    if (ksud_resume_input_hook) {
+        ret = register_kprobe(&input_event_kp);
+        if (ret) {
+            pr_emerg("ksud: failed to restore input_event kprobe: %d\n", ret);
+            return ret;
+        }
+        mutex_lock(&ksud_input_lock);
+        input_event_registered = true;
+        ksud_resume_input_hook = false;
+        mutex_unlock(&ksud_input_lock);
+    }
+    if (ksud_resume_read_hook) {
+        ret = ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);
+        if (ret) {
+            pr_emerg("ksud: failed to restore __NR_read hook: %d\n", ret);
+            return ret;
+        }
+        ksud_resume_read_hook = false;
+    }
+    if (ksud_resume_fstat_hook) {
+        ret = ksu_syscall_table_hook(__NR_fstat, ksu_sys_fstat, &orig_sys_fstat);
+        if (ret) {
+            pr_emerg("ksud: failed to restore __NR_fstat hook: %d\n", ret);
+            return ret;
+        }
+        ksud_resume_fstat_hook = false;
+    }
+
+    spin_lock_irqsave(&ksud_stop_lock, flags);
+    ksud_quiescing = false;
+    ksud_quiesce_active = false;
+    spin_unlock_irqrestore(&ksud_stop_lock, flags);
+    pr_info("ksud: resumed syscall/input hooks and admission\n");
     return 0;
 }
 
@@ -794,9 +875,21 @@ static void ksu_ksud_release(void)
 
 void ksu_ksud_exit(void);
 
+/*
+ * The ksud execve path can call on_post_fs_data(), which loads the allowlist
+ * and may initialize the observer/tracker.  Stop ksud before allowlist and
+ * throne_tracker quiesce.
+ */
+static const char *const ksu_ksud_deps[] = {
+    "allowlist", "throne_tracker", "feature", "selinux_hide",
+};
+
 static const struct ksu_subsystem ksu_ksud_subsystem = {
     .name = "ksud",
+    .deps = ksu_ksud_deps,
+    .nr_deps = ARRAY_SIZE(ksu_ksud_deps),
     .quiesce = ksu_ksud_quiesce,
+    .resume = ksu_ksud_resume,
     .release = ksu_ksud_release,
 };
 

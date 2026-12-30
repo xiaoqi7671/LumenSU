@@ -24,21 +24,27 @@
 #include <linux/compiler_types.h>
 #include <linux/hashtable.h>
 #include <linux/kref.h>
+#include <linux/workqueue.h>
+#include <linux/wait.h>
+#include <linux/delay.h>
+#include <linux/mm.h>
+#include <linux/cred.h>
+#include <linux/err.h>
+#include <linux/module.h>
+#include <linux/jiffies.h>
+#include <linux/lockdep.h>
 
 #include "klog.h" // IWYU pragma: keep
 #include "ksu.h"
 #include "runtime/ksud_boot.h"
 #include "selinux/selinux.h"
 #include "policy/allowlist.h"
+#include "policy/allowlist_persistence.h"
 #include "policy/uid_policy.h"
 #include "uapi/supercall.h"
 #include "manager/manager_identity.h"
 #include "infra/su_mount_ns.h"
 #include "feature/shell_su_adb_only.h"
-
-#define FILE_MAGIC 0x7f4b5355 // ' KSU', u32
-#define FILE_FORMAT_VERSION 4 // u32
-#define KERNEL_SU_ALLOWLIST_NAME ".allowlist"
 
 #define KSU_APP_PROFILE_PRESERVE_UID 9999 // NOBODY_UID
 #define KSU_DEFAULT_SELINUX_DOMAIN "u:r:" KERNEL_SU_DOMAIN ":s0"
@@ -47,10 +53,32 @@
 static struct root_profile default_root_profile;
 // This means that we will umount modules by default!
 static struct non_root_profile default_non_root_profile = { .umount_modules = true };
-static atomic_t ksu_allowlist_tw_ever_queued = ATOMIC_INIT(0);
-static atomic_t ksu_allowlist_tw_pending = ATOMIC_INIT(0);
-static DEFINE_MUTEX(ksu_allowlist_tw_lock);
-static bool ksu_allowlist_tw_quiescing;
+#define KSU_ALLOWLIST_RETRY_BASE_MS 100U
+#define KSU_ALLOWLIST_RETRY_MAX_MS 30000U
+#define KSU_ALLOWLIST_QUIESCE_TIMEOUT_MS 10000U
+
+struct allowlist_bridge {
+    struct callback_head cb;
+    struct task_struct *task;
+};
+
+static atomic64_t ksu_allowlist_requested_generation = ATOMIC64_INIT(0);
+static u64 ksu_allowlist_persisted_generation;
+static DEFINE_MUTEX(ksu_allowlist_state_lock);
+static DECLARE_WAIT_QUEUE_HEAD(ksu_allowlist_state_wait);
+static bool ksu_allowlist_quiescing;
+static bool ksu_allowlist_bridge_inflight;
+static bool ksu_allowlist_bridge_running;
+static bool ksu_allowlist_worker_active;
+static bool ksu_allowlist_worker_running;
+static unsigned int ksu_allowlist_active_writers;
+static struct file *ksu_allowlist_dir_file;
+static struct allowlist_bridge ksu_allowlist_bridge;
+static struct delayed_work ksu_allowlist_work;
+static struct workqueue_struct *ksu_allowlist_wq;
+static unsigned int ksu_allowlist_retry_attempt;
+static int ksu_allowlist_last_error;
+static bool ksu_allowlist_state_uncertain;
 static bool ksu_allowlist_subsystem_registered;
 
 static void __init init_default_profiles()
@@ -80,9 +108,6 @@ struct perm_data {
 #define ALLOW_LIST_BITS 8
 static DEFINE_HASHTABLE(allow_list, ALLOW_LIST_BITS);
 static u16 allow_list_count = 0;
-
-#define KERNEL_SU_ALLOWLIST_DIR "/data/adb/ksu"
-#define KERNEL_SU_ALLOWLIST KERNEL_SU_ALLOWLIST_DIR "/.allowlist"
 
 void ksu_persistent_allow_list(void);
 
@@ -222,11 +247,97 @@ static void put_perm_data(struct perm_data *data)
     kref_put(&data->ref, release_perm_data);
 }
 
-int ksu_set_app_profile(struct app_profile *profile)
+static void profile_normalize(const struct app_profile *src, struct app_profile *dst)
 {
+    size_t len;
+
+    memset(dst, 0, sizeof(*dst));
+    dst->version = src->version;
+    len = strnlen(src->key, sizeof(src->key));
+    if (len > sizeof(dst->key))
+        len = sizeof(dst->key);
+    memcpy(dst->key, src->key, len);
+    dst->curr_uid = src->curr_uid;
+    dst->allow_su = src->allow_su ? true : false;
+
+    if (dst->allow_su) {
+        dst->rp_config.use_default = src->rp_config.use_default ? true : false;
+        len = strnlen(src->rp_config.template_name, sizeof(src->rp_config.template_name));
+        if (len > sizeof(dst->rp_config.template_name))
+            len = sizeof(dst->rp_config.template_name);
+        memcpy(dst->rp_config.template_name, src->rp_config.template_name, len);
+
+        dst->rp_config.profile.uid = src->rp_config.profile.uid;
+        dst->rp_config.profile.gid = src->rp_config.profile.gid;
+        dst->rp_config.profile.groups_count = src->rp_config.profile.groups_count;
+        if (dst->rp_config.profile.groups_count <= KSU_MAX_GROUPS)
+            memcpy(dst->rp_config.profile.groups, src->rp_config.profile.groups,
+                   dst->rp_config.profile.groups_count * sizeof(dst->rp_config.profile.groups[0]));
+        memcpy(&dst->rp_config.profile.capabilities,
+               &src->rp_config.profile.capabilities,
+               sizeof(dst->rp_config.profile.capabilities));
+        len = strnlen(src->rp_config.profile.selinux_domain,
+                      sizeof(src->rp_config.profile.selinux_domain));
+        if (len > sizeof(dst->rp_config.profile.selinux_domain))
+            len = sizeof(dst->rp_config.profile.selinux_domain);
+        memcpy(dst->rp_config.profile.selinux_domain,
+               src->rp_config.profile.selinux_domain, len);
+        dst->rp_config.profile.namespaces = src->rp_config.profile.namespaces;
+        dst->rp_config.profile.flags = src->rp_config.profile.flags;
+    } else {
+        dst->nrp_config.use_default = src->nrp_config.use_default ? true : false;
+        dst->nrp_config.profile.umount_modules =
+            src->nrp_config.profile.umount_modules ? true : false;
+    }
+}
+
+static void allowlist_note_persist_locked(void)
+{
+    lockdep_assert_held(&ksu_uid_policy_mutex);
+    atomic64_inc(&ksu_allowlist_requested_generation);
+}
+
+/*
+ * Every allowlist hash mutation must pass this gate.  Once lifecycle quiesce
+ * starts, no new writer may enter and quiesce waits for already-admitted
+ * writers to finish before it can declare the subsystem drained.  This keeps
+ * the quiesce reversible even if an external caller's own stop path is only
+ * best-effort.
+ */
+static bool allowlist_writer_begin(void)
+{
+    bool allowed = false;
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    if (!ksu_allowlist_quiescing) {
+        ksu_allowlist_active_writers++;
+        allowed = true;
+    }
+    mutex_unlock(&ksu_allowlist_state_lock);
+    return allowed;
+}
+
+static void allowlist_writer_end(void)
+{
+    mutex_lock(&ksu_allowlist_state_lock);
+    if (unlikely(!ksu_allowlist_active_writers)) {
+        pr_err("allowlist: writer_end without active writer\n");
+        mutex_unlock(&ksu_allowlist_state_lock);
+        return;
+    }
+    ksu_allowlist_active_writers--;
+    wake_up_all(&ksu_allowlist_state_wait);
+    mutex_unlock(&ksu_allowlist_state_lock);
+}
+
+static int __ksu_set_app_profile(struct app_profile *profile, bool allow_persist)
+{
+    struct app_profile normalized;
     struct perm_data *p, *np;
     int result = 0;
-    bool changed = false;
+    bool policy_changed = false;
+    bool persist_changed = false;
+    bool notify = false;
 
     if (!profile_valid(profile)) {
         pr_err("Failed to set app profile: invalid profile!\n");
@@ -249,14 +360,20 @@ int ksu_set_app_profile(struct app_profile *profile)
         return -EINVAL;
     }
 
+    profile_normalize(profile, &normalized);
+
     mutex_lock(&ksu_uid_policy_mutex);
 
     hash_for_each_possible (allow_list, p, list, profile->curr_uid) {
         if (profile->curr_uid == p->profile.curr_uid) {
             if (strcmp(profile->key, p->profile.key) != 0) {
-                pr_warn("ksu_set_app_profile: key changed: uid=%d orig=%s new=%s\n", profile->curr_uid, p->profile.key,
-                        profile->key);
+                pr_warn("ksu_set_app_profile: key changed: uid=%d orig=%s new=%s\n",
+                        profile->curr_uid, p->profile.key, profile->key);
             }
+            persist_changed = memcmp(&p->profile, &normalized, sizeof(normalized)) != 0;
+            if (profile->curr_uid != KSU_APP_PROFILE_PRESERVE_UID)
+                policy_changed = !uid_policy_equal(&p->profile, &normalized);
+
             // found it, just override it all!
             np = (struct perm_data *)kzalloc(sizeof(struct perm_data), GFP_KERNEL);
             if (!np) {
@@ -264,8 +381,7 @@ int ksu_set_app_profile(struct app_profile *profile)
                 goto out_unlock;
             }
             kref_init(&np->ref);
-            memcpy(&np->profile, profile, sizeof(*profile));
-            changed = profile->curr_uid != KSU_APP_PROFILE_PRESERVE_UID && !uid_policy_equal(&p->profile, profile);
+            memcpy(&np->profile, &normalized, sizeof(normalized));
             hlist_replace_rcu(&p->list, &np->list);
             put_perm_data(p);
             goto out;
@@ -287,37 +403,61 @@ int ksu_set_app_profile(struct app_profile *profile)
     }
 
     kref_init(&np->ref);
-    memcpy(&np->profile, profile, sizeof(*profile));
-    if (profile->allow_su) {
-        pr_info("set root profile, key: %s, uid: %d, gid: %d, context: %s\n", profile->key, profile->curr_uid,
-                profile->rp_config.profile.gid, profile->rp_config.profile.selinux_domain);
+    memcpy(&np->profile, &normalized, sizeof(normalized));
+    persist_changed = true;
+    if (normalized.allow_su) {
+        pr_info("set root profile, key: %s, uid: %d, gid: %d, context: %s\n",
+                normalized.key, normalized.curr_uid, normalized.rp_config.profile.gid,
+                normalized.rp_config.profile.selinux_domain);
     } else {
-        pr_info("set app profile, key: %s, uid: %d, umount modules: %d\n", profile->key, profile->curr_uid,
-                profile->nrp_config.profile.umount_modules);
+        pr_info("set app profile, key: %s, uid: %d, umount modules: %d\n",
+                normalized.key, normalized.curr_uid,
+                normalized.nrp_config.profile.umount_modules);
     }
 
     hash_add_rcu(allow_list, &np->list, np->profile.curr_uid);
     ++allow_list_count;
-    changed = profile->curr_uid != KSU_APP_PROFILE_PRESERVE_UID;
+    policy_changed = normalized.curr_uid != KSU_APP_PROFILE_PRESERVE_UID;
 
 out:
     result = 0;
 
-    if (unlikely(profile->curr_uid == KSU_APP_PROFILE_PRESERVE_UID)) {
+    if (unlikely(normalized.curr_uid == KSU_APP_PROFILE_PRESERVE_UID)) {
         // set default non root profile
         bool old_umount = default_uid_policy_umount();
 
-        WRITE_ONCE(default_non_root_profile.umount_modules, profile->nrp_config.profile.umount_modules);
-        changed = old_umount != default_uid_policy_umount();
+        WRITE_ONCE(default_non_root_profile.umount_modules,
+                   normalized.nrp_config.profile.umount_modules);
+        policy_changed = old_umount != default_uid_policy_umount();
     }
 
-out_unlock:
-    if (changed)
+    if (policy_changed) {
         ksu_uid_policy_changed();
+        notify = true;
+    }
+    if (persist_changed && allow_persist)
+        allowlist_note_persist_locked();
+
+out_unlock:
     mutex_unlock(&ksu_uid_policy_mutex);
-    if (changed)
+    if (notify)
         ksu_uid_policy_notify();
+    if (persist_changed && allow_persist && result == 0)
+        ksu_persistent_allow_list();
     return result;
+}
+
+int ksu_set_app_profile(struct app_profile *profile)
+{
+    int ret;
+
+    if (!allowlist_writer_begin()) {
+        pr_warn("set_app_profile rejected while allowlist is quiescing\n");
+        return -ESHUTDOWN;
+    }
+    ret = __ksu_set_app_profile(profile, true);
+    allowlist_writer_end();
+    return ret;
 }
 
 bool __ksu_is_allow_uid(uid_t uid)
@@ -496,257 +636,364 @@ bool ksu_get_allow_list(int *array, u16 length, u16 *out_length, u16 *out_total,
     return true;
 }
 
-#define KERNEL_SU_ALLOWLIST_TMP (KERNEL_SU_ALLOWLIST ".tmp")
-
-static int write_allow_list(struct file *fp)
+static int persist_allow_list_batch(struct file *dir_file,
+                                    const struct app_profile *profiles,
+                                    size_t count, u64 generation,
+                                    bool *state_uncertain,
+                                    struct ksu_allowlist_save_result *save_result)
 {
-    u32 magic = FILE_MAGIC;
-    u32 version = FILE_FORMAT_VERSION;
-    struct perm_data *p = NULL;
-    loff_t off = 0;
-    int i;
-    ssize_t written;
+    const struct ksu_allowlist_persistence_ops *ops;
+    int ret;
 
-    // store magic and version
-    written = kernel_write(fp, &magic, sizeof(magic), &off);
-    if (written != sizeof(magic)) {
-        pr_err("save_allow_list write magic failed: %zd\n", written);
-        return written < 0 ? (int)written : -EIO;
+    memset(save_result, 0, sizeof(*save_result));
+    *state_uncertain = false;
+    ops = ksu_allowlist_persistence_get();
+    if (!ops || !ops->save) {
+        pr_err("allowlist persistence: no save backend registered\n");
+        return -ENOSYS;
     }
 
-    written = kernel_write(fp, &version, sizeof(version), &off);
-    if (written != sizeof(version)) {
-        pr_err("save_allow_list write version failed: %zd\n", written);
-        return written < 0 ? (int)written : -EIO;
+    ret = ops->save(dir_file, profiles, count, generation, save_result);
+    if (save_result->state_uncertain)
+        *state_uncertain = true;
+    if (!ret && !save_result->durable) {
+        pr_err("allowlist persistence: backend reported success without durable storage\n");
+        ret = save_result->sync_status ? save_result->sync_status :
+              save_result->write_status ? save_result->write_status : -EIO;
     }
+    return ret;
+}
 
-    mutex_lock(&ksu_uid_policy_mutex);
-    hash_for_each (allow_list, i, p, list) {
-        /* Copy the uid before dropping the lock; p may be freed after unlock. */
-        u32 uid = p->profile.curr_uid;
-        written = kernel_write(fp, &p->profile, sizeof(p->profile), &off);
-        if (written != sizeof(p->profile)) {
-            int ret = written < 0 ? (int)written : -EIO;
+static struct app_profile *allowlist_take_snapshot(u64 *generation, size_t *count_out)
+{
+    struct app_profile *snapshot = NULL;
+    size_t capacity = 0;
+
+    for (;;) {
+        struct perm_data *p;
+        size_t count, i = 0;
+        int bucket;
+
+        mutex_lock(&ksu_uid_policy_mutex);
+        *generation = atomic64_read(&ksu_allowlist_requested_generation);
+        count = allow_list_count;
+        if (count <= capacity) {
+            hash_for_each (allow_list, bucket, p, list) {
+                if (i < count)
+                    snapshot[i++] = p->profile;
+            }
             mutex_unlock(&ksu_uid_policy_mutex);
-            pr_err("save_allow_list write profile uid=%u failed: %zd\n",
-                   uid, written);
-            return ret;
+            *count_out = i;
+            return snapshot;
         }
-    }
-    mutex_unlock(&ksu_uid_policy_mutex);
+        mutex_unlock(&ksu_uid_policy_mutex);
 
-    return vfs_fsync(fp, 0);
+        if (snapshot)
+            kvfree(snapshot);
+        capacity = count;
+        snapshot = kvmalloc_array(capacity, sizeof(*snapshot), GFP_KERNEL);
+        if (!snapshot)
+            return ERR_PTR(-ENOMEM);
+    }
 }
 
-static int unlink_allow_list_tmp(struct file *fp)
+static void ksu_allowlist_worker(struct work_struct *work);
+static void ksu_allowlist_bridge_cb(struct callback_head *cb);
+
+static unsigned int allowlist_retry_delay_ms_locked(void)
 {
-    struct dentry *tmp = fp->f_path.dentry;
-    struct dentry *dir = dget_parent(tmp);
-    int ret;
+    unsigned int shift = min_t(unsigned int, ksu_allowlist_retry_attempt, 9);
+    unsigned int delay = KSU_ALLOWLIST_RETRY_BASE_MS << shift;
 
-    ret = mnt_want_write(fp->f_path.mnt);
-    if (ret)
-        goto out_dput_dir;
-
-    inode_lock_nested(d_inode(dir), I_MUTEX_PARENT);
-    if (d_unhashed(tmp) || tmp->d_parent != dir) {
-        ret = -ESTALE;
-        goto out_unlock;
-    }
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    ret = vfs_unlink(&nop_mnt_idmap, d_inode(dir), tmp, NULL);
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-    ret = vfs_unlink(&init_user_ns, d_inode(dir), tmp, NULL);
-#else
-    ret = vfs_unlink(d_inode(dir), tmp, NULL);
-#endif
-out_unlock:
-    inode_unlock(d_inode(dir));
-    mnt_drop_write(fp->f_path.mnt);
-out_dput_dir:
-    dput(dir);
-    return ret;
+    if (delay > KSU_ALLOWLIST_RETRY_MAX_MS)
+        delay = KSU_ALLOWLIST_RETRY_MAX_MS;
+    if (ksu_allowlist_retry_attempt < 9)
+        ksu_allowlist_retry_attempt++;
+    return delay;
 }
 
-static int replace_allow_list(struct file *fp)
+static void allowlist_kick_pending_retry_locked(void)
 {
-    struct dentry *tmp = fp->f_path.dentry;
-    struct dentry *dir = dget_parent(tmp);
-    struct dentry *target = NULL;
-    const char *name = KERNEL_SU_ALLOWLIST_NAME;
-    int ret;
-
-    ret = mnt_want_write(fp->f_path.mnt);
-    if (ret)
-        goto out_dput_dir;
-
-    inode_lock_nested(d_inode(dir), I_MUTEX_PARENT);
-    if (d_unhashed(tmp)) {
-        ret = -ESTALE;
-        goto out_unlock;
-    }
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
-    /*
-     * lookup_noperm() is a filesystem-internal helper and must not be used by
-     * generic code. lookup_one() is the exported interface for this context;
-     * since 6.16 it takes a qstr and the mount idmap explicitly.
-     */
-    target = lookup_one(&nop_mnt_idmap, &QSTR(name), dir);
-#else
-    target = lookup_one_len(name, dir, strlen(name));
-#endif
-    if (IS_ERR(target)) {
-        ret = PTR_ERR(target);
-        target = NULL;
-        goto out_unlock;
-    }
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-    {
-        struct renamedata rd = {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
-            .mnt_idmap = &nop_mnt_idmap,
-            .old_parent = dir,
-            .new_parent = dir,
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
-            .old_mnt_idmap = &nop_mnt_idmap,
-            .new_mnt_idmap = &nop_mnt_idmap,
-            .old_parent = dir,
-            .new_parent = dir,
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-            .old_mnt_idmap = &nop_mnt_idmap,
-            .new_mnt_idmap = &nop_mnt_idmap,
-            .old_dir = d_inode(dir),
-            .new_dir = d_inode(dir),
-#else
-            .old_mnt_userns = &init_user_ns,
-            .new_mnt_userns = &init_user_ns,
-            .old_dir = d_inode(dir),
-            .new_dir = d_inode(dir),
-#endif
-            .old_dentry = tmp,
-            .new_dentry = target,
-        };
-
-        ret = vfs_rename(&rd);
-    }
-#else
-    ret = vfs_rename(d_inode(dir), tmp, d_inode(dir), target, NULL, 0);
-#endif
-    if (ret)
-        pr_err("save_allow_list rename failed: %d\n", ret);
-
-out_unlock:
-    inode_unlock(d_inode(dir));
-    mnt_drop_write(fp->f_path.mnt);
-out_dput_dir:
-    dput(target);
-    dput(dir);
-    return ret;
+    if (ksu_allowlist_worker_active && !ksu_allowlist_worker_running &&
+        cancel_delayed_work(&ksu_allowlist_work))
+        ksu_allowlist_worker_active = false;
 }
 
-static int sync_allow_list_dir(void)
+static void allowlist_schedule_retry_locked(void)
 {
-    struct file *dir_fp;
-    int ret;
+    unsigned int delay_ms;
 
-    dir_fp = filp_open(KERNEL_SU_ALLOWLIST_DIR, O_RDONLY | O_DIRECTORY, 0);
-    if (IS_ERR(dir_fp))
-        return PTR_ERR(dir_fp);
+    if (!ksu_allowlist_wq || ksu_allowlist_worker_active)
+        return;
 
-    ret = vfs_fsync(dir_fp, 0);
-    filp_close(dir_fp, NULL);
-    return ret;
+    delay_ms = allowlist_retry_delay_ms_locked();
+    ksu_allowlist_worker_active = true;
+    if (!queue_delayed_work(ksu_allowlist_wq, &ksu_allowlist_work,
+                            msecs_to_jiffies(delay_ms)))
+        pr_warn("save_allow_list retry work was already queued\n");
+    wake_up_all(&ksu_allowlist_state_wait);
 }
 
-// TODO: move to kernel thread or work queue
-static void do_persistent_allow_list(struct callback_head *_cb)
+static void allowlist_schedule_locked(void)
 {
-    const struct cred *saved = override_creds(ksu_cred);
-    struct file *fp = filp_open(KERNEL_SU_ALLOWLIST_TMP,
-                                O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
-    if (IS_ERR(fp)) {
-        pr_err("save_allow_list create temp file failed: %ld\n", PTR_ERR(fp));
-        goto out;
-    }
+    if (!ksu_allowlist_wq)
+        return;
+    if (atomic64_read(&ksu_allowlist_requested_generation) <=
+        ksu_allowlist_persisted_generation)
+        return;
+    if (ksu_allowlist_bridge_inflight || ksu_allowlist_worker_active)
+        return;
 
-    int ret = write_allow_list(fp);
-    if (!ret)
-        ret = replace_allow_list(fp);
-
-    if (ret) {
-        int unlink_ret = unlink_allow_list_tmp(fp);
-        filp_close(fp, NULL);
-        if (unlink_ret && unlink_ret != -ENOENT)
-            pr_err("save_allow_list cleanup temp file failed: %d\n", unlink_ret);
-        pr_err("save_allow_list failed: %d, keeping existing allowlist\n", ret);
-        goto out;
-    }
-
-    filp_close(fp, NULL);
-    /*
-     * The rename has already published the new allowlist. A failure here only
-     * means the directory entry sync was not confirmed; the old file is no
-     * longer guaranteed to be preserved or visible after a crash.
-     */
-    ret = sync_allow_list_dir();
-    if (ret)
-        pr_err("save_allow_list sync directory failed after rename: %d\n", ret);
-
-out:
-    revert_creds(saved);
-    kfree(_cb);
-    atomic_dec(&ksu_allowlist_tw_pending);
-}
-
-void ksu_persistent_allow_list()
-{
-    struct task_struct *tsk;
-
-    rcu_read_lock();
-    tsk = get_pid_task(find_vpid(1), PIDTYPE_PID);
-    if (!tsk) {
-        rcu_read_unlock();
-        pr_err("save_allow_list find init task err\n");
+    if (ksu_allowlist_dir_file) {
+        ksu_allowlist_worker_active = true;
+        if (!queue_delayed_work(ksu_allowlist_wq, &ksu_allowlist_work, 0))
+            pr_warn("save_allow_list worker was already queued\n");
+        wake_up_all(&ksu_allowlist_state_wait);
         return;
     }
-    rcu_read_unlock();
 
-    struct callback_head *cb = kzalloc(sizeof(struct callback_head), GFP_KERNEL);
-    if (!cb) {
-        pr_err("save_allow_list alloc cb err\b");
-        goto put_task;
+    {
+        struct allowlist_bridge *bridge = &ksu_allowlist_bridge;
+        struct task_struct *tsk;
+        int ret;
+
+        rcu_read_lock();
+        tsk = get_pid_task(find_vpid(1), PIDTYPE_PID);
+        rcu_read_unlock();
+        if (!tsk) {
+            ksu_allowlist_last_error = -ESRCH;
+            pr_err("save_allow_list find init task err\n");
+            allowlist_schedule_retry_locked();
+            return;
+        }
+        if (!try_module_get(THIS_MODULE)) {
+            put_task_struct(tsk);
+            ksu_allowlist_last_error = -ENODEV;
+            allowlist_schedule_retry_locked();
+            return;
+        }
+
+        memset(bridge, 0, sizeof(*bridge));
+        bridge->task = tsk;
+        init_task_work(&bridge->cb, ksu_allowlist_bridge_cb);
+        ksu_allowlist_bridge_inflight = true;
+        ksu_allowlist_bridge_running = false;
+        ret = task_work_add(tsk, &bridge->cb, TWA_RESUME);
+        if (ret) {
+            ksu_allowlist_bridge_inflight = false;
+            bridge->task = NULL;
+            ksu_allowlist_last_error = ret;
+            pr_warn("save_allow_list add task_work failed: %d\n", ret);
+            put_task_struct(tsk);
+            module_put(THIS_MODULE);
+            allowlist_schedule_retry_locked();
+            return;
+        }
+        wake_up_all(&ksu_allowlist_state_wait);
     }
-    cb->func = do_persistent_allow_list;
+}
+
+static void ksu_allowlist_bridge_cb(struct callback_head *cb)
+{
+    struct allowlist_bridge *bridge =
+        container_of(cb, struct allowlist_bridge, cb);
+    struct task_struct *task = NULL;
+    struct file *dir_fp = NULL;
+    const struct cred *saved;
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    ksu_allowlist_bridge_running = true;
+    mutex_unlock(&ksu_allowlist_state_lock);
+
     /*
-     * PID 1 task_work is deliberately kept: do_persistent_allow_list() uses
-     * the init task's fs/root/mount namespace for filp_open(), so moving it to
-     * a workqueue is not proven equivalent.  Serialize successful publication
-     * with quiesce: ever_queued is set only after task_work_add() succeeds, and
-     * quiesce cannot observe a missing marker between add and publication.
-     * Once queued, unload stays fail-closed because PID 1 may not have run the
-     * callback yet (or may have dequeued it before entering module text).
+     * Quiesce keeps the bridge path alive until requested_generation has
+     * actually reached disk.  The writer gate prevents new mutations; this
+     * callback only serves a request that already existed before quiesce.
      */
-    mutex_lock(&ksu_allowlist_tw_lock);
-    if (ksu_allowlist_tw_quiescing) {
-        mutex_unlock(&ksu_allowlist_tw_lock);
-        kfree(cb);
-        goto put_task;
-    }
-    atomic_inc(&ksu_allowlist_tw_pending);
-    if (task_work_add(tsk, cb, TWA_RESUME)) {
-        atomic_dec(&ksu_allowlist_tw_pending);
-        mutex_unlock(&ksu_allowlist_tw_lock);
-        kfree(cb);
-        pr_warn("save_allow_list add task_work failed\n");
+    saved = override_creds(ksu_cred);
+    dir_fp = filp_open(KSU_ALLOWLIST_SLOT_DIR_PATH, O_RDONLY | O_DIRECTORY, 0);
+    revert_creds(saved);
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    ksu_allowlist_bridge_running = false;
+    ksu_allowlist_bridge_inflight = false;
+    task = bridge->task;
+    bridge->task = NULL;
+    if (IS_ERR_OR_NULL(dir_fp)) {
+        int err = IS_ERR(dir_fp) ? PTR_ERR(dir_fp) : -EIO;
+
+        ksu_allowlist_last_error = err;
+        pr_err("allowlist persistence: open slot directory failed: %d\n", err);
+        dir_fp = NULL;
+        allowlist_schedule_retry_locked();
     } else {
-        atomic_set(&ksu_allowlist_tw_ever_queued, 1);
-        mutex_unlock(&ksu_allowlist_tw_lock);
+        if (unlikely(ksu_allowlist_dir_file)) {
+            /* Should be impossible: scheduling excludes a second bridge. */
+            pr_err("save_allow_list bridge found unexpected pending dir_file\n");
+            allowlist_schedule_retry_locked();
+        } else {
+            ksu_allowlist_dir_file = dir_fp;
+            dir_fp = NULL;
+            allowlist_schedule_locked();
+        }
+    }
+    wake_up_all(&ksu_allowlist_state_wait);
+    mutex_unlock(&ksu_allowlist_state_lock);
+
+    if (dir_fp)
+        filp_close(dir_fp, NULL);
+    if (task)
+        put_task_struct(task);
+    module_put(THIS_MODULE);
+}
+
+static void ksu_allowlist_worker(struct work_struct *work)
+{
+    struct file *dir_file;
+    struct app_profile *snapshot = NULL;
+    u64 snapshot_gen = 0;
+    size_t snapshot_count = 0;
+    int err = 0;
+    bool failed = false;
+    bool uncertain = false;
+    struct ksu_allowlist_save_result save_result;
+
+    (void)work;
+    mutex_lock(&ksu_allowlist_state_lock);
+    ksu_allowlist_worker_running = true;
+    dir_file = ksu_allowlist_dir_file;
+    ksu_allowlist_dir_file = NULL;
+    if (!dir_file) {
+        /* A delayed retry slot: hand control back to the PID1 bridge. */
+        ksu_allowlist_worker_running = false;
+        ksu_allowlist_worker_active = false;
+        allowlist_schedule_locked();
+        wake_up_all(&ksu_allowlist_state_wait);
+        mutex_unlock(&ksu_allowlist_state_lock);
+        return;
+    }
+    mutex_unlock(&ksu_allowlist_state_lock);
+
+    while (true) {
+        bool continue_work;
+
+        mutex_lock(&ksu_allowlist_state_lock);
+        continue_work = atomic64_read(&ksu_allowlist_requested_generation) >
+                        ksu_allowlist_persisted_generation;
+        mutex_unlock(&ksu_allowlist_state_lock);
+        if (!continue_work)
+            break;
+
+        snapshot = allowlist_take_snapshot(&snapshot_gen, &snapshot_count);
+        if (IS_ERR(snapshot)) {
+            err = PTR_ERR(snapshot);
+            snapshot = NULL;
+            failed = true;
+            break;
+        }
+
+        mutex_lock(&ksu_allowlist_state_lock);
+        if (snapshot_gen <= ksu_allowlist_persisted_generation) {
+            mutex_unlock(&ksu_allowlist_state_lock);
+            kvfree(snapshot);
+            snapshot = NULL;
+            break;
+        }
+        mutex_unlock(&ksu_allowlist_state_lock);
+
+        {
+            const struct cred *saved = override_creds(ksu_cred);
+
+            err = persist_allow_list_batch(dir_file, snapshot,
+                                           snapshot_count, snapshot_gen,
+                                           &uncertain, &save_result);
+            revert_creds(saved);
+        }
+        kvfree(snapshot);
+        snapshot = NULL;
+        if (err) {
+            failed = true;
+            break;
+        }
+
+        mutex_lock(&ksu_allowlist_state_lock);
+        if (snapshot_gen > ksu_allowlist_persisted_generation)
+            ksu_allowlist_persisted_generation = snapshot_gen;
+        ksu_allowlist_retry_attempt = 0;
+        ksu_allowlist_last_error = 0;
+        ksu_allowlist_state_uncertain = false;
+        wake_up_all(&ksu_allowlist_state_wait);
+        mutex_unlock(&ksu_allowlist_state_lock);
+        cond_resched();
     }
 
-put_task:
-    put_task_struct(tsk);
+    if (dir_file)
+        filp_close(dir_file, NULL);
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    ksu_allowlist_worker_running = false;
+    ksu_allowlist_worker_active = false;
+    if (failed) {
+        ksu_allowlist_last_error = err;
+        ksu_allowlist_state_uncertain =
+            ksu_allowlist_state_uncertain || uncertain;
+        pr_err("allowlist worker failed: err=%d slot=%u gen=%llu write=%d sync_attempted=%d sync=%d durable=%d (requested=%llu persisted=%llu uncertain=%d)\n",
+               err, save_result.written_slot,
+               (unsigned long long)save_result.generation,
+               save_result.write_status, save_result.sync_attempted,
+               save_result.sync_status, save_result.durable,
+               (unsigned long long)atomic64_read(&ksu_allowlist_requested_generation),
+               (unsigned long long)ksu_allowlist_persisted_generation,
+               uncertain);
+        allowlist_schedule_retry_locked();
+    } else {
+        /* A newer generation may have arrived while the last batch ran. */
+        allowlist_schedule_locked();
+    }
+    wake_up_all(&ksu_allowlist_state_wait);
+    mutex_unlock(&ksu_allowlist_state_lock);
+}
+
+static void allowlist_ensure_workqueue(void)
+{
+    struct workqueue_struct *wq;
+
+    if (likely(READ_ONCE(ksu_allowlist_wq)))
+        return;
+
+    wq = alloc_ordered_workqueue("ksu_allowlist", WQ_MEM_RECLAIM);
+    if (!wq) {
+        pr_err("save_allow_list allocate workqueue failed\n");
+        return;
+    }
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    if (!ksu_allowlist_wq) {
+        WRITE_ONCE(ksu_allowlist_wq, wq);
+        wq = NULL;
+    }
+    mutex_unlock(&ksu_allowlist_state_lock);
+    if (wq)
+        destroy_workqueue(wq);
+}
+
+void ksu_persistent_allow_list(void)
+{
+    allowlist_ensure_workqueue();
+    mutex_lock(&ksu_allowlist_state_lock);
+    if (!ksu_allowlist_wq) {
+        mutex_unlock(&ksu_allowlist_state_lock);
+        return;
+    }
+    if (atomic64_read(&ksu_allowlist_requested_generation) <=
+        ksu_allowlist_persisted_generation) {
+        mutex_unlock(&ksu_allowlist_state_lock);
+        return;
+    }
+    /* A new generation must not sit behind an old retry backoff timer. */
+    allowlist_kick_pending_retry_locked();
+    allowlist_schedule_locked();
+    mutex_unlock(&ksu_allowlist_state_lock);
 }
 
 static void migrate_profile(u32 version, struct app_profile *profile)
@@ -774,72 +1021,100 @@ static void migrate_profile(u32 version, struct app_profile *profile)
     profile->version = KSU_APP_PROFILE_VER;
 }
 
-void ksu_load_allow_list()
+void ksu_load_allow_list(void)
 {
 #ifdef CONFIG_KSU_DISABLE_POLICY
     pr_info("allowlist load skipped because policy is disabled\n");
     return;
 #endif
+    const struct ksu_allowlist_persistence_ops *ops;
+    const struct cred *saved;
+    struct ksu_allowlist_load_result load_result;
+    bool needs_repersist = false;
+    size_t i;
+    int ret;
 
-    loff_t off = 0;
-    ssize_t ret = 0;
-    struct file *fp = NULL;
-    u32 magic;
-    u32 version;
-    size_t app_profile_size;
-
-    // load allowlist now!
-    fp = filp_open(KERNEL_SU_ALLOWLIST, O_RDONLY, 0);
-    if (IS_ERR(fp)) {
-        pr_err("load_allow_list open file failed: %ld\n", PTR_ERR(fp));
+    if (!allowlist_writer_begin()) {
+        pr_warn("load_allowlist rejected while allowlist is quiescing\n");
         return;
     }
 
-    // verify magic
-    if (kernel_read(fp, &magic, sizeof(magic), &off) != sizeof(magic) || magic != FILE_MAGIC) {
-        pr_err("allowlist file invalid: %d!\n", magic);
-        goto exit;
+    ops = ksu_allowlist_persistence_get();
+    if (!ops || !ops->load) {
+        pr_err("allowlist persistence: no load backend registered\n");
+        allowlist_writer_end();
+        return;
     }
 
-    // get file version
-    if (kernel_read(fp, &version, sizeof(version), &off) != sizeof(version)) {
-        pr_err("allowlist read version: %d failed\n", version);
-        goto exit;
-    }
-
-    if (version < 2 || version > KSU_APP_PROFILE_VER) {
-        pr_err("invalid allowlist version: %d\n", version);
-        goto exit;
-    }
-
-    pr_info("allowlist version: %d\n", version);
-
-    static const size_t kAppProfileSizePreV4 = 776;
-    app_profile_size = version < KSU_APP_PROFILE_VER ? kAppProfileSizePreV4 : sizeof(struct app_profile);
-
-    while (true) {
-        struct app_profile profile;
-
-        ret = kernel_read(fp, &profile, app_profile_size, &off);
-
-        if (ret != app_profile_size) {
-            if (ret != 0)
-                pr_info("load_allow_list read err: %zd\n", ret);
-            break;
+    memset(&load_result, 0, sizeof(load_result));
+    saved = override_creds(ksu_cred);
+    ret = ops->load(&load_result);
+    revert_creds(saved);
+    if (ret) {
+        if (load_result.state == KSU_ALLOWLIST_LOAD_MIGRATION_FAILED ||
+            load_result.migration_failed) {
+            pr_emerg("allowlist legacy migration failed: %d; legacy .allowlist preserved, refusing to treat this as a normal empty policy (quiesce will fail closed)\n",
+                     ret);
+            mutex_lock(&ksu_allowlist_state_lock);
+            ksu_allowlist_last_error = ret;
+            ksu_allowlist_state_uncertain = true;
+            mutex_unlock(&ksu_allowlist_state_lock);
+        } else {
+            pr_err("allowlist persistence: load failed: %d; keeping empty policy\n", ret);
         }
-
-        migrate_profile(version, &profile);
-
-        pr_info("load_allow_uid, name: %s, uid: %d, allow: %d\n", profile.key, profile.curr_uid, profile.allow_su);
-        ksu_set_app_profile(&profile);
+        allowlist_writer_end();
+        return;
     }
-    filp_close(fp, 0);
-    if (version < KSU_APP_PROFILE_VER)
-        ksu_persistent_allow_list();
-    return;
 
-exit:
-    filp_close(fp, 0);
+    mutex_lock(&ksu_allowlist_state_lock);
+    ksu_allowlist_persisted_generation = load_result.generation;
+    atomic64_set(&ksu_allowlist_requested_generation, load_result.generation);
+    ksu_allowlist_state_uncertain = false;
+    mutex_unlock(&ksu_allowlist_state_lock);
+
+    if (load_result.state == KSU_ALLOWLIST_LOAD_BOTH_INVALID) {
+        pr_emerg("allowlist persistence: both slots are invalid; starting with empty policy at generation 0\n");
+    } else if (load_result.state == KSU_ALLOWLIST_LOAD_FRESH) {
+        pr_info("allowlist persistence: initialized empty allowlist layout\n");
+    } else if (load_result.state == KSU_ALLOWLIST_LOAD_MIGRATED) {
+        pr_info("allowlist persistence: migrated legacy .allowlist to slot %u generation=%llu count=%zu; legacy file retained\n",
+                load_result.selected_slot,
+                (unsigned long long)load_result.generation,
+                load_result.count);
+    } else if (load_result.recovered_older_generation) {
+        pr_warn("allowlist persistence: recovered older valid generation=%llu from slot %u; another slot was invalid and must not be treated as latest policy\n",
+                (unsigned long long)load_result.generation,
+                load_result.selected_slot);
+    } else {
+        pr_info("allowlist persistence: loaded generation=%llu from slot %u count=%zu\n",
+                (unsigned long long)load_result.generation,
+                load_result.selected_slot, load_result.count);
+    }
+
+    for (i = 0; i < load_result.count; i++) {
+        struct app_profile profile = load_result.profiles[i];
+        u32 original_version = profile.version;
+
+        if (original_version >= 2 && original_version < KSU_APP_PROFILE_VER) {
+            migrate_profile(original_version, &profile);
+            needs_repersist = true;
+        }
+        pr_info("load_allow_uid, name: %s, uid: %d, allow: %d\n",
+                profile.key, profile.curr_uid, profile.allow_su);
+        ret = __ksu_set_app_profile(&profile, false);
+        if (ret)
+            pr_warn("load_allow_list: apply profile uid=%d failed: %d\n",
+                    profile.curr_uid, ret);
+    }
+    kvfree(load_result.profiles);
+
+    if (needs_repersist) {
+        mutex_lock(&ksu_uid_policy_mutex);
+        allowlist_note_persist_locked();
+        mutex_unlock(&ksu_uid_policy_mutex);
+        ksu_persistent_allow_list();
+    }
+    allowlist_writer_end();
 }
 
 void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data)
@@ -850,6 +1125,11 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data
 
     if (!ksu_boot_completed) {
         pr_info("boot not completed, skip prune\n");
+        return;
+    }
+
+    if (!allowlist_writer_begin()) {
+        pr_warn("prune_allowlist rejected while allowlist is quiescing\n");
         return;
     }
 
@@ -867,36 +1147,132 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data
             --allow_list_count;
         }
     }
-    if (modified)
+    if (modified) {
         ksu_uid_policy_changed();
+        allowlist_note_persist_locked();
+    }
     mutex_unlock(&ksu_uid_policy_mutex);
 
     if (modified) {
         ksu_uid_policy_notify();
-        smp_mb();
         ksu_persistent_allow_list();
     }
+    allowlist_writer_end();
+}
+
+static bool allowlist_drained_locked(void)
+{
+    return !ksu_allowlist_active_writers &&
+           !ksu_allowlist_bridge_inflight && !ksu_allowlist_bridge_running &&
+           !ksu_allowlist_worker_active && !ksu_allowlist_worker_running &&
+           !ksu_allowlist_dir_file &&
+           atomic64_read(&ksu_allowlist_requested_generation) ==
+               ksu_allowlist_persisted_generation &&
+           !ksu_allowlist_state_uncertain;
+}
+
+static bool allowlist_quiesce_drained(void)
+{
+    bool drained;
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    drained = allowlist_drained_locked();
+    mutex_unlock(&ksu_allowlist_state_lock);
+    return drained;
 }
 
 static int ksu_allowlist_quiesce(void)
 {
-    int pending;
+    unsigned long deadline;
+    u64 requested, persisted;
 
-    mutex_lock(&ksu_allowlist_tw_lock);
-    ksu_allowlist_tw_quiescing = true;
-    if (atomic_read(&ksu_allowlist_tw_ever_queued)) {
-        pending = atomic_read(&ksu_allowlist_tw_pending);
-        /*
-         * Do not disable the still-loaded runtime: a refused unload keeps the
-         * module and allowlist service active.
-         */
-        ksu_allowlist_tw_quiescing = false;
-        mutex_unlock(&ksu_allowlist_tw_lock);
-        pr_emerg("allowlist: refusing quiesce: PID1 task_work was queued (pending=%d); its namespace-sensitive callback may still reference module text\n",
-                 pending);
-        return -EOPNOTSUPP;
+    /*
+     * The workqueue may still be missing only after an allocation failure.
+     * Quiesce must drain dirty data, so make one bounded lazy allocation
+     * attempt before entering the drain loop.
+     */
+    allowlist_ensure_workqueue();
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    /*
+     * quiescing is the writer admission gate, not a cancellation flag:
+     * already admitted writers, the PID 1 bridge, the worker and pending
+     * retries must all continue until requested_generation has been persisted.
+     * Cancel a pending delayed retry slot (not a running worker) so drain does
+     * not unnecessarily wait for the full exponential backoff; any still-dirty
+     * generation is then immediately rescheduled.
+     */
+    ksu_allowlist_quiescing = true;
+    allowlist_kick_pending_retry_locked();
+    /*
+     * Forced drain starts a fresh bounded backoff sequence; a previous high
+     * retry count must not make a transient error exhaust the 10s drain
+     * window.  Failure still keeps dirty state and rolls back on timeout.
+     */
+    if (atomic64_read(&ksu_allowlist_requested_generation) >
+        ksu_allowlist_persisted_generation)
+        ksu_allowlist_retry_attempt = 0;
+    allowlist_schedule_locked();
+    wake_up_all(&ksu_allowlist_state_wait);
+    mutex_unlock(&ksu_allowlist_state_lock);
+
+    deadline = jiffies + msecs_to_jiffies(KSU_ALLOWLIST_QUIESCE_TIMEOUT_MS);
+    while (!allowlist_quiesce_drained()) {
+        long remaining = deadline - jiffies;
+
+        if (remaining <= 0)
+            break;
+        wait_event_timeout(ksu_allowlist_state_wait,
+                           allowlist_quiesce_drained(), remaining);
     }
-    mutex_unlock(&ksu_allowlist_tw_lock);
+
+    if (allowlist_quiesce_drained()) {
+        requested = atomic64_read(&ksu_allowlist_requested_generation);
+        mutex_lock(&ksu_allowlist_state_lock);
+        persisted = ksu_allowlist_persisted_generation;
+        mutex_unlock(&ksu_allowlist_state_lock);
+        pr_info("allowlist: quiesced and drained (requested=%llu persisted=%llu)\n",
+                (unsigned long long)requested,
+                (unsigned long long)persisted);
+        return 0;
+    }
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    requested = atomic64_read(&ksu_allowlist_requested_generation);
+    persisted = ksu_allowlist_persisted_generation;
+    pr_emerg("allowlist: refusing quiesce: requested=%llu persisted=%llu active_writers=%u bridge_inflight=%d bridge_running=%d worker_active=%d worker_running=%d dir_file=%d uncertain=%d\n",
+             (unsigned long long)requested,
+             (unsigned long long)persisted,
+             ksu_allowlist_active_writers,
+             ksu_allowlist_bridge_inflight, ksu_allowlist_bridge_running,
+             ksu_allowlist_worker_active, ksu_allowlist_worker_running,
+             ksu_allowlist_dir_file != NULL, ksu_allowlist_state_uncertain);
+    /*
+     * A refused quiesce keeps the module resident.  Reopen the writer gate
+     * and reschedule any dirty generation so normal persistence resumes
+     * instead of discarding the last updates or leaving the feature stopped.
+     */
+    ksu_allowlist_quiescing = false;
+    allowlist_schedule_locked();
+    wake_up_all(&ksu_allowlist_state_wait);
+    mutex_unlock(&ksu_allowlist_state_lock);
+    return -EBUSY;
+}
+
+static int ksu_allowlist_resume(void)
+{
+    mutex_lock(&ksu_allowlist_state_lock);
+    if (ksu_allowlist_quiescing) {
+        ksu_allowlist_quiescing = false;
+        if (atomic64_read(&ksu_allowlist_requested_generation) >
+            ksu_allowlist_persisted_generation) {
+            ksu_allowlist_retry_attempt = 0;
+            allowlist_schedule_locked();
+        }
+        wake_up_all(&ksu_allowlist_state_wait);
+        pr_info("allowlist: resumed writer admission and persistence service\n");
+    }
+    mutex_unlock(&ksu_allowlist_state_lock);
     return 0;
 }
 
@@ -905,11 +1281,13 @@ void ksu_allowlist_exit(void);
 static const struct ksu_subsystem ksu_allowlist_subsystem = {
     .name = "allowlist",
     .quiesce = ksu_allowlist_quiesce,
+    .resume = ksu_allowlist_resume,
     .release = ksu_allowlist_exit,
 };
 
 void __init ksu_allowlist_init(void)
 {
+    const struct ksu_allowlist_persistence_ops *ops;
     int ret;
 
     if (!ksu_allowlist_subsystem_registered) {
@@ -921,6 +1299,22 @@ void __init ksu_allowlist_init(void)
         ksu_allowlist_subsystem_registered = true;
     }
 
+    if (!ksu_allowlist_wq) {
+        INIT_DELAYED_WORK(&ksu_allowlist_work, ksu_allowlist_worker);
+        ksu_allowlist_wq = alloc_ordered_workqueue("ksu_allowlist", WQ_MEM_RECLAIM);
+        if (!ksu_allowlist_wq)
+            pr_emerg("allowlist: failed to allocate persistence workqueue\n");
+    }
+
+    ops = ksu_allowlist_persistence_get();
+    if (ops && ops->init) {
+        ret = ops->init();
+        if (ret)
+            pr_warn("allowlist persistence: early init deferred: %d\n", ret);
+    } else {
+        pr_emerg("allowlist persistence: no backend selected\n");
+    }
+
     init_default_profiles();
 }
 
@@ -928,7 +1322,31 @@ void ksu_allowlist_exit(void)
 {
     struct perm_data *np = NULL;
     struct hlist_node *tmp;
+    struct file *dir_file;
     int i;
+
+    cancel_delayed_work_sync(&ksu_allowlist_work);
+    if (ksu_allowlist_wq) {
+        destroy_workqueue(ksu_allowlist_wq);
+        ksu_allowlist_wq = NULL;
+    }
+
+    mutex_lock(&ksu_allowlist_state_lock);
+    dir_file = ksu_allowlist_dir_file;
+    ksu_allowlist_dir_file = NULL;
+    ksu_allowlist_worker_active = false;
+    ksu_allowlist_worker_running = false;
+    mutex_unlock(&ksu_allowlist_state_lock);
+    if (dir_file)
+        filp_close(dir_file, NULL);
+
+    {
+        const struct ksu_allowlist_persistence_ops *ops =
+            ksu_allowlist_persistence_get();
+
+        if (ops && ops->exit)
+            ops->exit();
+    }
 
     // free allowlist
     mutex_lock(&ksu_uid_policy_mutex);
@@ -936,5 +1354,6 @@ void ksu_allowlist_exit(void)
         hlist_del(&np->list);
         put_perm_data(np);
     }
+    allow_list_count = 0;
     mutex_unlock(&ksu_uid_policy_mutex);
 }

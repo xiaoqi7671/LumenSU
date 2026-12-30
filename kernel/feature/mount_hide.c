@@ -632,6 +632,12 @@ static const struct ksu_feature_handler mount_hide_handler = {
     .set_handler = mount_hide_feature_set,
 };
 
+static const char *const ksu_mount_hide_deps[] = { "feature" };
+static bool ksu_mount_hide_subsystem_registered;
+static bool ksu_mount_hide_handler_registered;
+static bool ksu_mount_hide_quiesce_active;
+static bool ksu_mount_hide_saved_handler;
+
 /*
  * Quiesce cannot prove unload safety for static proc fops open/show callbacks:
  * a CPU may have fetched the old open slot before restore, and historical fds
@@ -656,12 +662,19 @@ static int ksu_mount_hide_quiesce(void)
         pr_emerg("mount_hide: refusing quiesce: static open/show callbacks were published; pre-entry window and historical fds cannot be proven safe\n");
         return -EOPNOTSUPP;
     }
+    if (!ksu_mount_hide_quiesce_active) {
+        ksu_mount_hide_saved_handler = ksu_mount_hide_handler_registered;
+        ksu_mount_hide_quiesce_active = true;
+    }
     mutex_unlock(&ksu_mount_hide_mutex);
 
-    ret = ksu_unregister_feature_handler(KSU_FEATURE_MOUNT_HIDE);
-    if (ret && ret != -ENOENT) {
-        pr_err("mount_hide: unregister feature handler failed: %d\n", ret);
-        return ret;
+    if (ksu_mount_hide_handler_registered) {
+        ret = ksu_unregister_feature_handler(KSU_FEATURE_MOUNT_HIDE);
+        if (ret && ret != -ENOENT) {
+            pr_err("mount_hide: unregister feature handler failed: %d\n", ret);
+            return ret;
+        }
+        ksu_mount_hide_handler_registered = false;
     }
 
     mutex_lock(&ksu_mount_hide_mutex);
@@ -671,7 +684,11 @@ static int ksu_mount_hide_quiesce(void)
          * handler and keep the running feature intact.
          */
         mutex_unlock(&ksu_mount_hide_mutex);
-        ksu_register_feature_handler(&mount_hide_handler);
+        if (ksu_mount_hide_saved_handler) {
+            ret = ksu_register_feature_handler(&mount_hide_handler);
+            ksu_mount_hide_handler_registered = (ret == 0);
+        }
+        ksu_mount_hide_quiesce_active = false;
         pr_emerg("mount_hide: refusing quiesce after concurrent enable; restored feature handler\n");
         return -EOPNOTSUPP;
     }
@@ -681,11 +698,39 @@ static int ksu_mount_hide_quiesce(void)
     return 0;
 }
 
+static int ksu_mount_hide_resume(void)
+{
+    int ret = 0;
+    bool was_registered;
+
+    if (!ksu_mount_hide_quiesce_active)
+        return 0;
+    was_registered = ksu_mount_hide_saved_handler;
+    if (was_registered && !ksu_mount_hide_handler_registered) {
+        ret = ksu_register_feature_handler(&mount_hide_handler);
+        if (ret) {
+            pr_emerg("mount_hide: failed to restore feature handler: %d\n", ret);
+            return ret;
+        }
+        ksu_mount_hide_handler_registered = true;
+    }
+    mutex_lock(&ksu_mount_hide_mutex);
+    WRITE_ONCE(ksu_mount_hide_accepting, true);
+    smp_mb();
+    mutex_unlock(&ksu_mount_hide_mutex);
+    ksu_mount_hide_quiesce_active = false;
+    pr_info("mount_hide: resumed accepting state and feature entry\n");
+    return 0;
+}
+
+
 static const struct ksu_subsystem ksu_mount_hide_subsystem = {
     .name = "mount_hide",
+    .deps = ksu_mount_hide_deps,
+    .nr_deps = ARRAY_SIZE(ksu_mount_hide_deps),
     .quiesce = ksu_mount_hide_quiesce,
+    .resume = ksu_mount_hide_resume,
 };
-static bool ksu_mount_hide_subsystem_registered;
 
 void __init ksu_mount_hide_init(void)
 {
@@ -701,7 +746,9 @@ void __init ksu_mount_hide_init(void)
         ksu_mount_hide_subsystem_registered = true;
     }
 
-    if (ksu_register_feature_handler(&mount_hide_handler))
+    ret = ksu_register_feature_handler(&mount_hide_handler);
+    ksu_mount_hide_handler_registered = (ret == 0);
+    if (ret)
         pr_err("Failed to register mount_hide feature handler\n");
 }
 

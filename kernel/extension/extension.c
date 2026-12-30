@@ -29,9 +29,11 @@
 #include "klog.h" // IWYU pragma: keep
 
 static const struct ksu_extension_handler *extension_handlers[KSU_EXTENSION_MAX];
+static const struct ksu_extension_handler *extension_saved_handlers[KSU_EXTENSION_MAX];
 
 static DEFINE_MUTEX(extension_mutex);
 static bool ksu_extension_quiescing;
+static bool ksu_extension_quiesced;
 static bool ksu_extension_subsystem_registered;
 
 static const char *const extension_names[KSU_EXTENSION_MAX] = {
@@ -510,9 +512,27 @@ void ksu_extension_apply_forced(void)
 static int ksu_extension_quiesce(void)
 {
     mutex_lock(&extension_mutex);
+    if (!ksu_extension_quiesced) {
+        memcpy(extension_saved_handlers, extension_handlers, sizeof(extension_handlers));
+        memset(extension_handlers, 0, sizeof(extension_handlers));
+        ksu_extension_quiesced = true;
+    }
     ksu_extension_quiescing = true;
-    memset(extension_handlers, 0, sizeof(extension_handlers));
     mutex_unlock(&extension_mutex);
+    return 0;
+}
+
+static int ksu_extension_resume(void)
+{
+    mutex_lock(&extension_mutex);
+    if (ksu_extension_quiesced) {
+        memcpy(extension_handlers, extension_saved_handlers, sizeof(extension_handlers));
+        memset(extension_saved_handlers, 0, sizeof(extension_saved_handlers));
+        ksu_extension_quiesced = false;
+    }
+    ksu_extension_quiescing = false;
+    mutex_unlock(&extension_mutex);
+    pr_info("extension: resumed extension handler table\n");
     return 0;
 }
 
@@ -521,6 +541,7 @@ void ksu_extension_exit(void);
 static const struct ksu_subsystem ksu_extension_subsystem = {
     .name = "extension",
     .quiesce = ksu_extension_quiesce,
+    .resume = ksu_extension_resume,
     .release = ksu_extension_exit,
 };
 

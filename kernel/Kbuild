@@ -39,6 +39,7 @@ kernelsu-objs += extension/dynamic_sig_fallback.o
 endif
 
 kernelsu-objs += policy/allowlist.o
+kernelsu-objs += policy/allowlist_f2fs_dual_slot.o
 kernelsu-objs += policy/app_profile.o
 kernelsu-objs += policy/feature.o
 kernelsu-objs += policy/uid_policy.o

@@ -16,6 +16,7 @@
 #include "hook/syscall_hook_manager.h"
 #include "hook/tp_marker.h"
 #include "feature/sucompat.h"
+#include "feature/kernel_umount.h"
 #include "hook/setuid_hook.h"
 #include "hook/syscall_hook.h"
 #include "hook/syscall_event_bridge.h"
@@ -25,8 +26,11 @@
 #include "hook/riscv64/syscall_regs.h"
 #endif
 
-#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+/* Keep acceptance gate defined even on kernels without syscall tracepoints:
+ * quiesce/rollback and the failed-init cleanup reference it unconditionally. */
 static bool ksu_hook_manager_accepting;
+
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
 
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
@@ -74,6 +78,7 @@ enum {
 };
 
 static struct kretprobe *tp_probes;
+static bool tp_probes_attached;
 static unsigned int pending_changes;
 static bool tracking;
 
@@ -129,10 +134,17 @@ static int tp_change_end(struct kretprobe_instance *ri, struct pt_regs *regs)
     return 0;
 }
 
-static void free_tp_probes(unsigned int count)
+static void free_tp_probes(void)
 {
-    while (count)
-        unregister_kretprobe(&tp_probes[--count]);
+    if (!tp_probes)
+        return;
+    if (tp_probes_attached) {
+        unsigned int count = TP_PROBE_COUNT;
+
+        while (count)
+            unregister_kretprobe(&tp_probes[--count]);
+        tp_probes_attached = false;
+    }
     kfree(tp_probes);
     tp_probes = NULL;
 }
@@ -149,7 +161,29 @@ static int remove_tp_probes(void)
     ksu_set_only_listener_locked(false);
     ksu_tp_marker_unlock(&flags);
 
-    free_tp_probes(TP_PROBE_COUNT);
+    free_tp_probes();
+    return 0;
+}
+
+/* Detach probes without freeing their allocation so a later rollback can
+ * re-register the same kretprobe descriptors. */
+static int detach_tp_probes(void)
+{
+    unsigned long flags;
+    unsigned int count;
+
+    if (!tp_probes || !tp_probes_attached)
+        return 0;
+
+    ksu_tp_marker_lock(&flags);
+    tracking = false;
+    ksu_set_only_listener_locked(false);
+    ksu_tp_marker_unlock(&flags);
+
+    count = TP_PROBE_COUNT;
+    while (count)
+        unregister_kretprobe(&tp_probes[--count]);
+    tp_probes_attached = false;
     return 0;
 }
 
@@ -185,17 +219,21 @@ static void __init init_tp_probes(void)
         ret = register_kretprobe(rp);
         if (ret) {
             pr_warn("hook_manager: cannot track %s: %d\n", rp->kp.symbol_name, ret);
-            free_tp_probes(i);
+            while (i)
+                unregister_kretprobe(&tp_probes[--i]);
+            kfree(tp_probes);
+            tp_probes = NULL;
             goto shared;
         }
     }
+    tp_probes_attached = true;
     return;
 
 shared:
     pr_warn("hook_manager: cannot track syscall probes, keeping syscall tracing enabled for all tasks\n");
 }
 
-static void __init start_tp_tracking(void)
+static void start_tp_tracking(void)
 {
     unsigned long flags;
 
@@ -207,6 +245,31 @@ static void __init start_tp_tracking(void)
     update_marker_mode_locked();
     ksu_tp_marker_unlock(&flags);
 }
+
+static int resume_tp_probes(void)
+{
+    unsigned int i;
+    int ret;
+
+    if (!tp_probes)
+        return 0;
+    if (tp_probes_attached) {
+        start_tp_tracking();
+        return 0;
+    }
+    for (i = 0; i < TP_PROBE_COUNT; i++) {
+        ret = register_kretprobe(&tp_probes[i]);
+        if (ret) {
+            pr_emerg("hook_manager: failed to restore kretprobe %u: %d\n", i, ret);
+            while (i)
+                unregister_kretprobe(&tp_probes[--i]);
+            return ret;
+        }
+    }
+    tp_probes_attached = true;
+    start_tp_tracking();
+    return 0;
+}
 #else
 static void __init init_tp_probes(void)
 {
@@ -217,6 +280,14 @@ static inline void start_tp_tracking(void)
 {
 }
 static inline int remove_tp_probes(void)
+{
+    return 0;
+}
+static inline int detach_tp_probes(void)
+{
+    return 0;
+}
+static inline int resume_tp_probes(void)
 {
     return 0;
 }
@@ -252,6 +323,15 @@ static void ksu_syscall_hook_manager_cleanup_failed_init(void)
 
     WRITE_ONCE(ksu_hook_manager_accepting, false);
     smp_mb();
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+    if (sys_enter_registered) {
+        unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
+        tracepoint_synchronize_unregister();
+        sys_enter_registered = false;
+        remove_tp_probes();
+        ksu_unmark_all_process();
+    }
+#endif
     ksu_unregister_syscall_hook(__NR_setresuid);
     ksu_unregister_syscall_hook(__NR_execve);
     ksu_unregister_syscall_hook(__NR_execveat);
@@ -276,34 +356,54 @@ static void ksu_syscall_hook_manager_cleanup_failed_init(void)
 }
 
 static bool ksu_hook_manager_quiesced;
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+static bool ksu_quiesce_saved_tracepoint;
+#endif
 
 static int ksu_syscall_hook_manager_quiesce(void)
 {
-    int failures = 0;
+#if defined(__aarch64__)
+    int ret;
+#endif
 
     if (ksu_hook_manager_quiesced)
         return 0;
 
-#if defined(__aarch64__)
     /*
-     * Static sys_call_table callbacks have no approved pre-entry window
-     * protection.  Refuse before detaching the tracepoint so a denied unload
-     * leaves the running hooks functional and the module reference held.
+     * Every refusal check must happen before the first live change.  Once
+     * accepting is cleared or the tracepoint is detached, this function must
+     * either finish the quiesce or restore everything through resume().
      */
+#if defined(__aarch64__)
     if (READ_ONCE(ksu_dispatcher_nr) >= 0) {
         pr_emerg("hook_manager: refusing quiesce: static sys_call_table dispatcher cannot cover CPUs that already fetched the old slot\n");
         return -EOPNOTSUPP;
     }
+    ret = ksu_syscall_hook_precheck();
+    if (ret) {
+        pr_emerg("hook_manager: refusing quiesce: syscall routing table still has active hooks (%d)\n", ret);
+        return ret;
+    }
+#else
+    pr_emerg("hook_manager: no permanent syscall Gate on this architecture; refusing quiesce\n");
+    return -EOPNOTSUPP;
 #endif
 
     pr_info("hook_manager: quiesce\n");
 
-    /*
-     * 1. Stop new redirection and synchronize the tracepoint callback so no
-     *    CPU can be inside ksu_sys_enter_handler after this point.
-     */
     WRITE_ONCE(ksu_hook_manager_accepting, false);
     smp_mb();
+
+#if defined(__aarch64__)
+    ret = ksu_syscall_hook_quiesce();
+    if (ret) {
+        pr_emerg("hook_manager: syscall routing quiesce failed: %d; restoring acceptance\n", ret);
+        WRITE_ONCE(ksu_hook_manager_accepting, true);
+        smp_mb();
+        return ret;
+    }
+#endif
+
 #if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
     {
         bool had_sys_enter = sys_enter_registered;
@@ -314,44 +414,14 @@ static int ksu_syscall_hook_manager_quiesce(void)
             sys_enter_registered = false;
             pr_info("hook_manager: sys_enter tracepoint unregistered\n");
         }
-        {
-            int ret = remove_tp_probes();
-            if (ret) {
-                pr_emerg("hook_manager: tp probe removal failed: %d\n", ret);
-                return ret;
-            }
-        }
+        detach_tp_probes();
         if (had_sys_enter)
             ksu_unmark_all_process();
+        ksu_quiesce_saved_tracepoint = had_sys_enter;
     }
 #endif
 
-    /*
-     * 2. Close permanent syscall Gates and drain admitted dispatcher calls.
-     *    A CPU that passed the tracepoint before unregister but has not yet
-     *    entered the dispatcher slot is handled by the Gate's permanent
-     *    fallback after close (or is counted if it entered before close).
-     *    Routing table/sucompat dependencies stay alive until this succeeds.
-     */
-#if defined(__aarch64__)
-    failures += ksu_syscall_hook_quiesce() ? 1 : 0;
-    if (failures) {
-        pr_emerg("hook_manager: syscall Gate drain failed; keeping routing and dependencies\n");
-        return failures;
-    }
-#else
-    /*
-     * x86_64/RISC-V still use the legacy module-text syscall dispatcher.  The
-     * active counter there cannot cover a CPU that already fetched the
-     * dispatcher pointer before table restoration, so never claim a safe
-     * quiesce on those architectures.  Keep all routing, handlers and
-     * dependency resources alive; the long-term module reference stays held.
-     */
-    pr_emerg("hook_manager: no permanent syscall Gate on this architecture; refusing quiesce\n");
-    return -EOPNOTSUPP;
-#endif
-
-    /* 3. No module dispatcher can execute now; drop routing and hook deps. */
+    /* No module dispatcher can execute now; drop routing and hook deps. */
     ksu_unregister_syscall_hook(__NR_setresuid);
     ksu_unregister_syscall_hook(__NR_execve);
     ksu_unregister_syscall_hook(__NR_execveat);
@@ -359,15 +429,78 @@ static int ksu_syscall_hook_manager_quiesce(void)
     ksu_unregister_syscall_hook(__NR_faccessat);
 
     ksu_sucompat_exit();
-    failures += ksu_setuid_hook_exit();
-    if (failures) {
-        pr_emerg("hook_manager: %d dependency quiesce failure(s); keeping module reference path failed\n",
-                 failures);
-        return failures;
-    }
+    ksu_setuid_hook_exit();
+
     ksu_hook_manager_quiesced = true;
     pr_info("hook_manager: QUIESCED\n");
     return 0;
+}
+
+static int ksu_syscall_hook_manager_resume(void)
+{
+    int ret = 0;
+    int rc;
+
+    if (!ksu_hook_manager_quiesced)
+        return 0;
+
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+    if (ksu_quiesce_saved_tracepoint) {
+        ret = resume_tp_probes();
+        if (ret)
+            return ret;
+        ksu_mark_running_process();
+        ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
+        if (ret) {
+            pr_emerg("hook_manager: failed to restore sys_enter tracepoint: %d\n", ret);
+            return ret;
+        }
+        sys_enter_registered = true;
+        ksu_quiesce_saved_tracepoint = false;
+    }
+#endif
+
+#if defined(__aarch64__)
+    ksu_syscall_hook_resume();
+#endif
+
+    rc = ksu_sucompat_init();
+    if (rc) {
+        pr_emerg("hook_manager: failed to restore sucompat feature handler: %d\n", rc);
+        return rc;
+    }
+    rc = ksu_kernel_umount_init();
+    if (rc) {
+        pr_emerg("hook_manager: failed to restore kernel_umount feature handler: %d\n", rc);
+        return rc;
+    }
+
+    rc = ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
+    if (!rc)
+        rc = ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
+    if (!rc)
+        rc = ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
+    if (!rc)
+        rc = ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
+    if (!rc)
+        rc = ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
+    if (rc) {
+        pr_emerg("hook_manager: failed to restore syscall routing hooks: %d\n", rc);
+        return rc;
+    }
+
+    WRITE_ONCE(ksu_hook_manager_accepting, true);
+    smp_mb();
+    ksu_hook_manager_quiesced = false;
+    pr_info("hook_manager: resumed routing, tracepoint and dependency entries\n");
+    return 0;
+}
+
+static void ksu_syscall_hook_manager_release(void)
+{
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS) && defined(CONFIG_KRETPROBES)
+    free_tp_probes();
+#endif
 }
 
 /* Normal boot: ksu_hook_execve_common() calls ksud and preinit handlers, so
@@ -390,6 +523,8 @@ static struct ksu_subsystem ksu_syscall_manager_subsystem = {
     .deps = ksu_syscall_manager_deps_late,
     .nr_deps = ARRAY_SIZE(ksu_syscall_manager_deps_late),
     .quiesce = ksu_syscall_hook_manager_quiesce,
+    .resume = ksu_syscall_hook_manager_resume,
+    .release = ksu_syscall_hook_manager_release,
 };
 
 int __init ksu_syscall_hook_manager_init(void)
@@ -456,7 +591,12 @@ int __init ksu_syscall_hook_manager_init(void)
     }
 #endif
 
-    ksu_sucompat_init();
+    ret = ksu_sucompat_init();
+    if (ret) {
+        pr_err("hook_manager: failed to register sucompat feature handler: %d; rolling back syscall hooks\n", ret);
+        ksu_syscall_hook_manager_cleanup_failed_init();
+        return ret;
+    }
     return 0;
 }
 

@@ -120,6 +120,10 @@ jobs:
           out="${GITHUB_WORKSPACE}/out/lkm"
           mkdir -p "$out"
           cp kernelsu.ko "${out}/${KMI}_kernelsu.ko"
+          # Keep PR CFI inputs identical to the formal build-lkm artifact: debug
+          # sections contain relocations that strict legacy CFI would reject as
+          # non-.cfi_jt pointers even though they are not runtime callbacks.
+          llvm-strip -d "${out}/${KMI}_kernelsu.ko"
           grep -aFq "welcome to KernelSU version ${KSU_VERSION_CODE}" "${out}/${KMI}_kernelsu.ko"
           grep -aFq "${KSU_PACKAGE_NAME}" "${out}/${KMI}_kernelsu.ko"
           grep -aFq "${KSU_EXPECTED_HASH}" "${out}/${KMI}_kernelsu.ko"

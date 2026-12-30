@@ -125,11 +125,13 @@ int ksu_handle_umount(uid_t old_uid, uid_t new_uid)
     return 0;
 }
 
-void __init ksu_kernel_umount_init(void)
+int ksu_kernel_umount_init(void)
 {
-    if (ksu_register_feature_handler(&kernel_umount_handler)) {
-        pr_err("Failed to register kernel_umount feature handler\n");
-    }
+    int ret = ksu_register_feature_handler(&kernel_umount_handler);
+
+    if (ret)
+        pr_err("Failed to register kernel_umount feature handler: %d\n", ret);
+    return ret;
 }
 
 void ksu_kernel_umount_exit(void)

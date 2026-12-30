@@ -644,9 +644,18 @@ static int ksu_file_wrapper_quiesce(void)
     return 0;
 }
 
+static int ksu_file_wrapper_resume(void)
+{
+    /* quiesce() never removes a published wrapper inode/fd; success only
+     * means none was ever installed.  Resume therefore has no state to
+     * restore, and must also be a safe no-op after a refused quiesce. */
+    return 0;
+}
+
 static const struct ksu_subsystem ksu_file_wrapper_subsystem = {
     .name = "file_wrapper",
     .quiesce = ksu_file_wrapper_quiesce,
+    .resume = ksu_file_wrapper_resume,
     .release = ksu_file_wrapper_release_all,
 };
 static bool ksu_file_wrapper_subsystem_registered;

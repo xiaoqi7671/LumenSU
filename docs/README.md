@@ -26,7 +26,8 @@ A kernel-based root solution for Android, evolved from [`tiann/KernelSU`](https:
 - LumenSU supports GKI 2.0 devices (kernel version 5.10 and above).
 - Older kernels are also compatible (minimum 4.14+), but you need to compile the kernel yourself.
 - With additional backports, 3.x kernels (3.4–3.18) can be supported.
-- Currently supported architectures: `arm64-v8a`, `armeabi-v7a (bare)`, `X86_64`, `riscv64`.
+- Current official release architecture: **ARM64 (`arm64-v8a`) only**.
+- **Temporarily unsupported / not built:** `x86_64`, `riscv64` and ARM32 (`armeabi-v7a`). Their source and architecture definitions remain in the repository; re-enabling them requires completing the corresponding source adaptation and CI validation. This is not a permanent removal or abandonment.
 - **Note**: This project has evolved independently since forking from `tiann/KernelSU`; compatibility is based on testing in this repository and no longer equals the official KernelSU support scope.
 
 ## Kernel Compatibility Status
