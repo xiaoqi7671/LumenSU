@@ -30,6 +30,8 @@ enum ksu_allowlist_load_state {
     KSU_ALLOWLIST_LOAD_VALID = 1,          /* selected highest valid generation */
     KSU_ALLOWLIST_LOAD_FALLBACK_OLD = 2,   /* one slot invalid; valid slot used */
     KSU_ALLOWLIST_LOAD_BOTH_INVALID = 3,   /* no slot passed validation */
+    KSU_ALLOWLIST_LOAD_MIGRATED = 4,       /* legacy .allowlist migrated to slot */
+    KSU_ALLOWLIST_LOAD_MIGRATION_FAILED = 5, /* legacy exists but cannot load */
 };
 
 struct ksu_allowlist_load_result {
@@ -45,6 +47,9 @@ struct ksu_allowlist_load_result {
     bool recovered_older_generation;
     bool both_slots_invalid;
     bool slots_created;
+    bool migrated_from_legacy;
+    bool migration_failed;
+    int migration_error;
 };
 
 struct ksu_allowlist_save_result {

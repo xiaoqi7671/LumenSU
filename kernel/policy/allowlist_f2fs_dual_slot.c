@@ -16,9 +16,11 @@
 #include <linux/cred.h>
 #include <linux/byteorder/generic.h>
 #include <linux/limits.h>
+#include <linux/stat.h>
 
 #include "klog.h"
 #include "ksu.h"
+#include "selinux/selinux.h"
 #include "policy/app_profile.h"
 #include "policy/allowlist_persistence.h"
 
@@ -26,6 +28,15 @@
 #define KSU_ALLOWLIST_DIR_NAME "allowlist"
 #define KSU_ALLOWLIST_SLOT_A_NAME "slot_a"
 #define KSU_ALLOWLIST_SLOT_B_NAME "slot_b"
+
+/* Legacy single-file format: /data/adb/ksu/.allowlist */
+#define KSU_LEGACY_ALLOWLIST_PATH "/data/adb/ksu/.allowlist"
+#define KSU_LEGACY_ALLOWLIST_MAGIC 0x7f4b5355U
+#define KSU_LEGACY_ALLOWLIST_MIN_VERSION 2U
+#define KSU_LEGACY_ALLOWLIST_MAX_VERSION 4U
+#define KSU_LEGACY_ALLOWLIST_PRE_V4_PROFILE_SIZE 776U
+#define KSU_LEGACY_DEFAULT_SELINUX_DOMAIN "u:r:" KERNEL_SU_DOMAIN ":s0"
+#define KSU_LEGACY_OLD_SELINUX_DOMAIN "u:r:su:s0"
 
 #define KSU_ALLOWLIST_SLOT_MAGIC 0x4b53554cU /* 'KSUL' */
 #define KSU_ALLOWLIST_SLOT_FORMAT_VERSION 1U
@@ -47,6 +58,46 @@ struct ksu_allowlist_slot_header {
     __le32 profile_size;
     __le64 checksum;
 } __packed;
+
+/*
+ * Exact v2/v3 legacy profile layout.  It is the current app_profile layout
+ * without the trailing root_profile.flags field added in v4 (784 -> 776).
+ */
+struct ksu_legacy_root_profile_pre_v4 {
+    __s32 uid;
+    __s32 gid;
+    __u32 groups_count;
+    __s32 groups[KSU_MAX_GROUPS];
+    struct {
+        __u64 effective;
+        __u64 permitted;
+        __u64 inheritable;
+    } capabilities;
+    char selinux_domain[KSU_SELINUX_DOMAIN];
+    __s32 namespaces;
+};
+
+struct ksu_legacy_app_profile_pre_v4 {
+    __u32 version;
+    char key[KSU_MAX_PACKAGE_NAME];
+    __s32 curr_uid;
+    bool allow_su;
+    union {
+        struct {
+            bool use_default;
+            char template_name[KSU_MAX_PACKAGE_NAME];
+            struct ksu_legacy_root_profile_pre_v4 profile;
+        } rp_config;
+        struct {
+            bool use_default;
+            struct non_root_profile profile;
+        } nrp_config;
+    };
+};
+
+typedef char ksu_legacy_profile_size_check[
+    sizeof(struct ksu_legacy_app_profile_pre_v4) ==
+            KSU_LEGACY_ALLOWLIST_PRE_V4_PROFILE_SIZE ? 1 : -1];
 
 static const char *const ksu_allowlist_slot_names[2] = {
     KSU_ALLOWLIST_SLOT_A_NAME,
@@ -220,51 +271,32 @@ out_unlock:
     return ret;
 }
 
-static int ksu_slot_write_zero_fill(struct file *fp, loff_t start, loff_t end)
-{
-    void *zero_buf;
-    loff_t off = start;
-    int ret = 0;
-
-    if (start >= end)
-        return 0;
-    zero_buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
-    if (!zero_buf)
-        return -ENOMEM;
-
-    while (off < end) {
-        size_t chunk = min_t(loff_t, PAGE_SIZE, end - off);
-
-        ret = (int)ksu_slot_write_exact(fp, &off, zero_buf, chunk);
-        if (ret)
-            break;
-    }
-    kfree(zero_buf);
-    return ret;
-}
-
 static int ksu_slot_ensure_file(struct file *dir_file, unsigned int idx,
                                 bool *created)
 {
     struct file *fp;
     size_t size;
-    int ret;
+    int ret = 0;
 
     fp = ksu_slot_open_in_dir(dir_file, ksu_allowlist_slot_names[idx],
                               O_RDWR | O_CREAT | O_NOFOLLOW, 0644);
     if (IS_ERR(fp))
         return PTR_ERR(fp);
 
-    size = i_size_read(file_inode(fp));
+    size = (size_t)i_size_read(file_inode(fp));
     if (size == 0) {
-        ret = ksu_slot_write_zero_fill(fp, 0, KSU_ALLOWLIST_SLOT_CAPACITY);
-        if (!ret)
-            ret = vfs_fsync(fp, 0);
+        /*
+         * Create only a fixed-length sparse placeholder.  No policy bytes
+         * are written or synced here: a zero/placeholder slot fails magic
+         * validation and is never treated as valid.  Durability is established
+         * only when a complete slot record is written and fsynced later.
+         */
+        ret = vfs_truncate(&fp->f_path, KSU_ALLOWLIST_SLOT_CAPACITY);
         if (!ret)
             *created = true;
     } else {
-        /* Existing file: validation decides whether its contents/size are
-         * usable; normal updates never truncate, create or rename slots. */
+        /* Leave existing (including short/partial) files untouched here;
+         * validation decides whether they are usable or corrupt. */
         ret = 0;
     }
     filp_close(fp, NULL);
@@ -353,6 +385,18 @@ static int ksu_slot_validate(struct file *dir_file, unsigned int idx,
     }
 
     result->slot_generation[idx] = le64_to_cpu(header.generation);
+    {
+        struct ksu_allowlist_slot_header zero_header;
+
+        memset(&zero_header, 0, sizeof(zero_header));
+        if (memcmp(&header, &zero_header, sizeof(header)) == 0) {
+            /* Pristine sparse placeholder created by init/load: not valid,
+             * but not a corrupted record either. */
+            ret = -ENODATA;
+            result->slot_error[idx] = ret;
+            goto out_close;
+        }
+    }
     if (le32_to_cpu(header.magic) != KSU_ALLOWLIST_SLOT_MAGIC ||
         le32_to_cpu(header.format_version) != KSU_ALLOWLIST_SLOT_FORMAT_VERSION ||
         le32_to_cpu(header.profile_size) != sizeof(struct app_profile)) {
@@ -414,6 +458,266 @@ out_close:
     return ret;
 }
 
+static bool ksu_legacy_profile_boundary_valid(const struct app_profile *profile,
+                                              u32 file_version)
+{
+    size_t len;
+
+    if (profile->version != file_version) {
+        pr_err("allowlist legacy: profile embedded version %u != file version %u\n",
+               profile->version, file_version);
+        return false;
+    }
+    len = strnlen(profile->key, sizeof(profile->key));
+    if (len >= sizeof(profile->key)) {
+        pr_err("allowlist legacy: profile key is not NUL-terminated\n");
+        return false;
+    }
+    if (profile->allow_su) {
+        if (profile->rp_config.profile.groups_count > KSU_MAX_GROUPS) {
+            pr_err("allowlist legacy: invalid groups_count in profile %s\n",
+                   profile->key);
+            return false;
+        }
+        len = strnlen(profile->rp_config.profile.selinux_domain,
+                      sizeof(profile->rp_config.profile.selinux_domain));
+        if (len == 0 ||
+            len >= sizeof(profile->rp_config.profile.selinux_domain)) {
+            pr_err("allowlist legacy: invalid selinux_domain in profile %s\n",
+                   profile->key);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ksu_legacy_migrate_profile(u32 file_version,
+                                       struct app_profile *profile)
+{
+    char *domain;
+    size_t domain_len =
+        sizeof(profile->rp_config.profile.selinux_domain);
+
+    if (file_version == 2 && profile->allow_su) {
+        domain = profile->rp_config.profile.selinux_domain;
+        if (strcmp(domain, KSU_LEGACY_OLD_SELINUX_DOMAIN) == 0) {
+            strscpy_pad(domain, KSU_LEGACY_DEFAULT_SELINUX_DOMAIN,
+                        domain_len);
+            pr_info("allowlist legacy: migrated domain for profile %s\n",
+                    profile->key);
+        }
+    }
+    if (file_version < KSU_APP_PROFILE_VER && profile->allow_su)
+        profile->rp_config.profile.flags = FLAG_KSU_NO_NEW_PRIVS;
+
+    profile->version = KSU_APP_PROFILE_VER;
+}
+
+static int ksu_legacy_read_all(struct app_profile **out_profiles,
+                               size_t *out_count)
+{
+    struct file *fp;
+    loff_t off = 0;
+    loff_t file_size;
+    __le32 magic_le, version_le;
+    u32 magic, version;
+    size_t record_size, count, payload_len, i;
+    u64 max_file_size;
+    struct app_profile *profiles = NULL;
+    int ret;
+
+    *out_profiles = NULL;
+    *out_count = 0;
+
+    fp = filp_open(KSU_LEGACY_ALLOWLIST_PATH, O_RDONLY | O_NOFOLLOW, 0);
+    if (IS_ERR(fp)) {
+        ret = PTR_ERR(fp);
+        if (ret != -ENOENT)
+            pr_err("allowlist legacy: open %s failed: %d\n",
+                   KSU_LEGACY_ALLOWLIST_PATH, ret);
+        return ret;
+    }
+    if (!S_ISREG(file_inode(fp)->i_mode)) {
+        ret = -EINVAL;
+        pr_err("allowlist legacy: %s is not a regular file\n",
+               KSU_LEGACY_ALLOWLIST_PATH);
+        goto out_close;
+    }
+
+    file_size = i_size_read(file_inode(fp));
+    max_file_size = sizeof(u32) * 2 +
+        (u64)KSU_ALLOWLIST_MAX_PROFILES * sizeof(struct app_profile);
+    if (file_size < (loff_t)(sizeof(u32) * 2) ||
+        (u64)file_size > max_file_size) {
+        ret = -EUCLEAN;
+        pr_err("allowlist legacy: invalid file size %lld\n",
+               (long long)file_size);
+        goto out_close;
+    }
+
+    ret = (int)ksu_slot_read_exact(fp, &off, &magic_le, sizeof(magic_le));
+    if (!ret)
+        ret = (int)ksu_slot_read_exact(fp, &off, &version_le,
+                                       sizeof(version_le));
+    if (ret)
+        goto out_close;
+    magic = le32_to_cpu(magic_le);
+    version = le32_to_cpu(version_le);
+    if (magic != KSU_LEGACY_ALLOWLIST_MAGIC) {
+        ret = -EINVAL;
+        pr_err("allowlist legacy: bad magic %08x\n", magic);
+        goto out_close;
+    }
+    if (version < KSU_LEGACY_ALLOWLIST_MIN_VERSION ||
+        version > KSU_LEGACY_ALLOWLIST_MAX_VERSION) {
+        ret = -EOPNOTSUPP;
+        pr_err("allowlist legacy: unsupported version %u\n", version);
+        goto out_close;
+    }
+
+    record_size = (version < KSU_APP_PROFILE_VER) ?
+        KSU_LEGACY_ALLOWLIST_PRE_V4_PROFILE_SIZE :
+        sizeof(struct app_profile);
+    if ((file_size - (loff_t)(sizeof(u32) * 2)) % (loff_t)record_size != 0) {
+        ret = -EUCLEAN;
+        pr_err("allowlist legacy: trailing partial record (size=%lld record=%zu)\n",
+               (long long)file_size, record_size);
+        goto out_close;
+    }
+    count = (size_t)((file_size - (loff_t)(sizeof(u32) * 2)) /
+                     (loff_t)record_size);
+    if (count > KSU_ALLOWLIST_MAX_PROFILES) {
+        ret = -E2BIG;
+        pr_err("allowlist legacy: too many profiles %zu\n", count);
+        goto out_close;
+    }
+    payload_len = count * sizeof(struct app_profile);
+    if (count) {
+        profiles = kvmalloc(payload_len, GFP_KERNEL);
+        if (!profiles) {
+            ret = -ENOMEM;
+            goto out_close;
+        }
+        memset(profiles, 0, payload_len);
+    }
+
+    for (i = 0; i < count; i++) {
+        struct app_profile *profile = &profiles[i];
+
+        if (version == KSU_APP_PROFILE_VER) {
+            ret = (int)ksu_slot_read_exact(fp, &off, profile,
+                                           sizeof(*profile));
+        } else {
+            struct ksu_legacy_app_profile_pre_v4 legacy;
+
+            memset(&legacy, 0, sizeof(legacy));
+            ret = (int)ksu_slot_read_exact(fp, &off, &legacy,
+                                           sizeof(legacy));
+            if (!ret) {
+                memset(profile, 0, sizeof(*profile));
+                memcpy(profile->key, legacy.key, sizeof(profile->key));
+                profile->curr_uid = legacy.curr_uid;
+                profile->allow_su = legacy.allow_su;
+                profile->version = legacy.version;
+                memcpy(&profile->rp_config, &legacy.rp_config,
+                       sizeof(legacy.rp_config));
+            }
+        }
+        if (ret)
+            goto out_free;
+        if (!ksu_legacy_profile_boundary_valid(profile, version)) {
+            ret = -EUCLEAN;
+            goto out_free;
+        }
+        ksu_legacy_migrate_profile(version, profile);
+    }
+    filp_close(fp, NULL);
+    *out_profiles = profiles;
+    *out_count = count;
+    return 0;
+
+out_free:
+    kvfree(profiles);
+out_close:
+    filp_close(fp, NULL);
+    return ret;
+}
+
+static int ksu_f2fs_try_migrate_legacy(struct file *dir_file,
+                                       struct ksu_allowlist_load_result *result)
+{
+    struct app_profile *legacy_profiles = NULL;
+    size_t legacy_count = 0;
+    struct ksu_allowlist_save_result save_result;
+    struct app_profile *validated = NULL;
+    size_t validated_count = 0;
+    u64 validated_generation = 0;
+    int ret;
+
+    ret = ksu_legacy_read_all(&legacy_profiles, &legacy_count);
+    if (ret == -ENOENT)
+        return -ENOENT;
+    if (ret) {
+        result->state = KSU_ALLOWLIST_LOAD_MIGRATION_FAILED;
+        result->migration_failed = true;
+        result->migration_error = ret;
+        pr_emerg("allowlist legacy: cannot parse legacy file (%d); preserving it unchanged and refusing to treat this as a normal empty policy\n",
+                 ret);
+        return ret;
+    }
+
+    ret = ksu_f2fs_dual_slot_save(dir_file, legacy_profiles, legacy_count,
+                                  1, &save_result);
+    if (ret || !save_result.durable) {
+        if (!ret)
+            ret = save_result.sync_status ? save_result.sync_status :
+                  save_result.write_status ? save_result.write_status : -EIO;
+        result->state = KSU_ALLOWLIST_LOAD_MIGRATION_FAILED;
+        result->migration_failed = true;
+        result->migration_error = ret;
+        pr_emerg("allowlist legacy: migration write/fsync failed (%d, write=%d sync=%d durable=%d); preserving legacy file and refusing empty-policy fallback\n",
+                 ret, save_result.write_status, save_result.sync_status,
+                 save_result.durable);
+        kvfree(legacy_profiles);
+        return ret;
+    }
+
+    kvfree(legacy_profiles);
+    legacy_profiles = NULL;
+
+    ret = ksu_slot_validate(dir_file, (unsigned int)ksu_allowlist_active_slot,
+                            result, &validated, &validated_count,
+                            &validated_generation);
+    if (ret) {
+        result->state = KSU_ALLOWLIST_LOAD_MIGRATION_FAILED;
+        result->migration_failed = true;
+        result->migration_error = ret;
+        ksu_allowlist_active_slot = -1;
+        ksu_allowlist_active_generation = 0;
+        pr_emerg("allowlist legacy: migrated slot failed read-back validation (%d); preserving legacy file and refusing empty-policy fallback\n",
+                 ret);
+        return ret;
+    }
+
+    result->profiles = validated;
+    result->count = validated_count;
+    result->generation = validated_generation;
+    result->selected_slot = (unsigned int)ksu_allowlist_active_slot;
+    result->valid_mask = 1U << result->selected_slot;
+    result->slot_error[result->selected_slot] = 0;
+    result->slot_generation[result->selected_slot] = validated_generation;
+    result->state = KSU_ALLOWLIST_LOAD_MIGRATED;
+    result->migrated_from_legacy = true;
+    result->migration_failed = false;
+    result->migration_error = 0;
+    result->both_slots_invalid = false;
+    result->recovered_older_generation = false;
+    pr_info("allowlist legacy: migrated %zu profiles to slot %u generation=%llu; legacy file retained\n",
+            validated_count, result->selected_slot,
+            (unsigned long long)validated_generation);
+    return 0;
+}
+
 static int ksu_f2fs_dual_slot_init(void)
 {
     const struct cred *saved = NULL;
@@ -441,6 +745,7 @@ static int ksu_f2fs_dual_slot_load(struct ksu_allowlist_load_result *result)
     u64 best_generation = 0;
     unsigned int best_slot = 2;
     unsigned int valid_mask = 0;
+    unsigned int empty_mask = 0;
     unsigned int i;
     unsigned int created_mask = 0;
     int ret;
@@ -466,8 +771,11 @@ static int ksu_f2fs_dual_slot_load(struct ksu_allowlist_load_result *result)
 
         ret = ksu_slot_validate(dir_file, i, result, &profiles, &count,
                                 &generation);
-        if (ret)
+        if (ret) {
+            if (ret == -ENODATA)
+                empty_mask |= (1U << i);
             continue;
+        }
 
         valid_mask |= (1U << i);
         result->slot_error[i] = 0;
@@ -484,8 +792,6 @@ static int ksu_f2fs_dual_slot_load(struct ksu_allowlist_load_result *result)
             kvfree(profiles);
         }
     }
-    filp_close(dir_file, NULL);
-
     result->valid_mask = valid_mask;
     result->generation = best_generation;
     result->count = best_count;
@@ -495,7 +801,13 @@ static int ksu_f2fs_dual_slot_load(struct ksu_allowlist_load_result *result)
         result->recovered_older_generation = false;
         ksu_allowlist_active_slot = -1;
         ksu_allowlist_active_generation = 0;
-        if (ksu_allowlist_fresh_layout) {
+        ret = ksu_f2fs_try_migrate_legacy(dir_file, result);
+        filp_close(dir_file, NULL);
+        if (ret == 0)
+            return 0;
+        if (ret != -ENOENT)
+            return ret;
+        if (ksu_allowlist_fresh_layout || empty_mask == 0x3) {
             result->state = KSU_ALLOWLIST_LOAD_FRESH;
             result->both_slots_invalid = false;
             pr_info("allowlist persistence: initialized fresh empty slots\n");
@@ -507,11 +819,18 @@ static int ksu_f2fs_dual_slot_load(struct ksu_allowlist_load_result *result)
         }
         return 0;
     }
+    filp_close(dir_file, NULL);
 
     result->selected_slot = best_slot;
-    result->state = (valid_mask == 0x3) ?
-        KSU_ALLOWLIST_LOAD_VALID : KSU_ALLOWLIST_LOAD_FALLBACK_OLD;
-    result->recovered_older_generation = (valid_mask != 0x3);
+    {
+        unsigned int other_slot = best_slot ? 0U : 1U;
+        bool other_empty = !(valid_mask & (1U << other_slot)) &&
+                           (empty_mask & (1U << other_slot));
+
+        result->state = (valid_mask == 0x3 || other_empty) ?
+            KSU_ALLOWLIST_LOAD_VALID : KSU_ALLOWLIST_LOAD_FALLBACK_OLD;
+        result->recovered_older_generation = (valid_mask != 0x3) && !other_empty;
+    }
     ksu_allowlist_active_slot = (int)best_slot;
     ksu_allowlist_active_generation = best_generation;
 
@@ -596,10 +915,12 @@ static int ksu_f2fs_dual_slot_save(struct file *dir_file,
     ret = (int)ksu_slot_write_exact(fp, &off, &header, sizeof(header));
     if (!ret && payload_len)
         ret = (int)ksu_slot_write_exact(fp, &off, profiles, payload_len);
-    /* Repair a truncated slot only when it is being overwritten; a normal
-     * update operates on an already fixed-capacity file and skips this. */
+    /* Restore the fixed logical length only when overwriting a short or
+     * uninitialized file.  Extending via truncate keeps the tail sparse: no
+     * full-capacity zero write is issued, and the already fixed-capacity
+     * normal-update path does not change file length at all. */
     if (!ret && size != KSU_ALLOWLIST_SLOT_CAPACITY)
-        ret = ksu_slot_write_zero_fill(fp, off, KSU_ALLOWLIST_SLOT_CAPACITY);
+        ret = vfs_truncate(&fp->f_path, KSU_ALLOWLIST_SLOT_CAPACITY);
     if (ret) {
         result->write_status = ret;
         result->durable = false;

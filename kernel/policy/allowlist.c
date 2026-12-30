@@ -1051,7 +1051,17 @@ void ksu_load_allow_list(void)
     ret = ops->load(&load_result);
     revert_creds(saved);
     if (ret) {
-        pr_err("allowlist persistence: load failed: %d; keeping empty policy\n", ret);
+        if (load_result.state == KSU_ALLOWLIST_LOAD_MIGRATION_FAILED ||
+            load_result.migration_failed) {
+            pr_emerg("allowlist legacy migration failed: %d; legacy .allowlist preserved, refusing to treat this as a normal empty policy (quiesce will fail closed)\n",
+                     ret);
+            mutex_lock(&ksu_allowlist_state_lock);
+            ksu_allowlist_last_error = ret;
+            ksu_allowlist_state_uncertain = true;
+            mutex_unlock(&ksu_allowlist_state_lock);
+        } else {
+            pr_err("allowlist persistence: load failed: %d; keeping empty policy\n", ret);
+        }
         allowlist_writer_end();
         return;
     }
@@ -1066,6 +1076,11 @@ void ksu_load_allow_list(void)
         pr_emerg("allowlist persistence: both slots are invalid; starting with empty policy at generation 0\n");
     } else if (load_result.state == KSU_ALLOWLIST_LOAD_FRESH) {
         pr_info("allowlist persistence: initialized empty allowlist layout\n");
+    } else if (load_result.state == KSU_ALLOWLIST_LOAD_MIGRATED) {
+        pr_info("allowlist persistence: migrated legacy .allowlist to slot %u generation=%llu count=%zu; legacy file retained\n",
+                load_result.selected_slot,
+                (unsigned long long)load_result.generation,
+                load_result.count);
     } else if (load_result.recovered_older_generation) {
         pr_warn("allowlist persistence: recovered older valid generation=%llu from slot %u; another slot was invalid and must not be treated as latest policy\n",
                 (unsigned long long)load_result.generation,
