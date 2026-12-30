@@ -82,6 +82,8 @@ const char *ksu_lifecycle_registration_failed_name(void);
 
 int ksu_lifecycle_prepare_unload(struct ksu_lifecycle_status *status);
 int ksu_lifecycle_rollback_init(struct ksu_lifecycle_status *status);
+/* Retry recovery from ROLLBACK_FAILED without releasing anything. */
+int ksu_lifecycle_retry_rollback(struct ksu_lifecycle_status *status);
 void ksu_lifecycle_get_status(struct ksu_lifecycle_status *status);
 bool ksu_lifecycle_is_quiesced(void);
 void ksu_lifecycle_release_all(void);

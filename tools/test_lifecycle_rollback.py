@@ -136,13 +136,27 @@ def static_checks():
 
     quiesce_registered = body("ksu_lifecycle_quiesce_registered(", lifecycle)
     assert "sub->quiesce()" in quiesce_registered
-    assert "ksu_lifecycle_rollback_after_failure(order, i, idx, ret, status)" in quiesce_registered
+    assert "ksu_lifecycle_rollback_after_failure(order, i, idx, ret, allow_missing_deps, status)" in quiesce_registered
     # No lifecycle state lock held across quiesce callback.
     assert quiesce_registered.index("mutex_unlock(&ksu_lifecycle_mutex)") < quiesce_registered.index("sub->quiesce()")
 
+    retry_rollback = body("ksu_lifecycle_retry_rollback_locked(", lifecycle)
+    assert "ksu_global_state != KSU_LIFECYCLE_ROLLBACK_FAILED" in retry_rollback
+    assert "KSU_LIFECYCLE_ROLLING_BACK" in retry_rollback
+    assert "ksu_lifecycle_resume_one(idx, &resume_failed_idx)" in retry_rollback
+    assert "state == KSU_SUBSYSTEM_RUNNING" in retry_rollback
+    assert "ksu_global_state = KSU_LIFECYCLE_QUIESCE_FAILED" in retry_rollback
+    assert "ksu_global_state = KSU_LIFECYCLE_ROLLBACK_FAILED" in retry_rollback
+    assert "ksu_rollback_origin_error" in retry_rollback
+    assert "state == KSU_SUBSYSTEM_RELEASED" in retry_rollback
+    public_retry = body("ksu_lifecycle_retry_rollback(", lifecycle)
+    assert "ksu_lifecycle_retry_rollback_locked(status)" in public_retry
+    assert "int ksu_lifecycle_retry_rollback(struct ksu_lifecycle_status *status);" in header
+
     prepare = body("ksu_lifecycle_prepare_unload(", lifecycle)
     assert "ksu_global_state == KSU_LIFECYCLE_ROLLBACK_FAILED" in prepare
-    assert "refusing unload: previous rollback failed" in prepare
+    assert "ksu_lifecycle_retry_rollback_locked(status)" in prepare
+    assert "refusing unload: previous rollback failed" not in prepare
     assert "ksu_global_state = KSU_LIFECYCLE_QUIESCED" in prepare
 
     release = body("ksu_lifecycle_release_all(", lifecycle)
@@ -154,6 +168,7 @@ def static_checks():
 
     rollback_init = body("ksu_lifecycle_rollback_init(", lifecycle)
     assert "ksu_global_state == KSU_LIFECYCLE_ROLLBACK_FAILED" in rollback_init
+    assert "ksu_lifecycle_retry_rollback_locked(status)" in rollback_init
     assert "ksu_lifecycle_order_locked(order, &order_count, true)" in rollback_init
     assert "ksu_registration_failed = false" in rollback_init
 
@@ -198,6 +213,51 @@ def static_checks():
     assert "static void __init init_tp_probes" in sysrc
     assert "free_tp_probes" in body("ksu_syscall_hook_manager_release(", sysrc)
     print("lifecycle static checks: PASS")
+
+
+def p1_recovery_checks():
+    """Source-level regression checks for ksud input hook and syscall resume."""
+    ksud = (ROOT / "kernel/runtime/ksud_integration.c").read_text()
+    worker = body("do_stop_input_hook(", ksud)
+    assert "ksud_resume_input_hook = true" not in worker
+    quiesce = body("ksu_ksud_quiesce(", ksud)
+    unregister = quiesce.index("unregister_kprobe(&input_event_kp)")
+    mark = quiesce.index("ksud_resume_input_hook = true")
+    assert unregister < mark, "ksud quiesce must mark resume only after unregister"
+    recheck = quiesce.index("2. Re-check")
+    assert recheck < quiesce.index("if (input_event_registered)", recheck) < unregister
+    assert mark < quiesce.index("mutex_unlock(&ksud_input_lock);", mark)
+    resume = body("ksu_ksud_resume(", ksud)
+    assert "register_kprobe(&input_event_kp)" in resume
+    assert "input_event_registered = true" in resume
+    assert "ksud_resume_input_hook = false" in resume
+
+    # read/fstat use the same table-hook path and already gate each restore on
+    # its saved-resume flag; fail-closed flag clearing must remain present.
+    assert "ksud_resume_read_hook" in quiesce and "ksud_resume_read_hook" in resume
+    assert "ksud_resume_fstat_hook" in quiesce and "ksud_resume_fstat_hook" in resume
+
+    for arch in ("arm64", "riscv64", "x86_64"):
+        hook = (ROOT / f"kernel/hook/{arch}/syscall_hook.c").read_text()
+        reg = body("ksu_register_syscall_hook(", hook)
+        assert "READ_ONCE(syscall_hooks[nr]) == fn" in reg, f"{arch}: restore must be idempotent"
+        assert "return 0;" in reg[reg.index("READ_ONCE(syscall_hooks[nr]) == fn"):]
+
+    mgr = (ROOT / "kernel/hook/syscall_hook_manager.c").read_text()
+    resume_mgr = body("ksu_syscall_hook_manager_resume(", mgr)
+    assert "rc = ksu_sucompat_init();" in resume_mgr
+    assert "rc = ksu_kernel_umount_init();" in resume_mgr
+    assert resume_mgr.count("if (rc)") >= 3
+    assert "cleanup_failed_init" in body("ksu_syscall_hook_manager_init(", mgr)
+    for rel in ("kernel/feature/sucompat.c", "kernel/feature/kernel_umount.c"):
+        src = (ROOT / rel).read_text()
+        fn = "ksu_sucompat_init(" if "sucompat" in rel else "ksu_kernel_umount_init("
+        b = body(fn, src)
+        assert "int ret = ksu_register_feature_handler" in b
+        assert "return ret;" in b
+        hdr = pathlib.Path(rel).with_suffix(".h")
+        assert f"int {fn[:-1]}(void);" in (ROOT / hdr).read_text()
+    print("P1 rollback recovery source checks: PASS")
 
 
 def reverse_topo_order(registered, deps):
@@ -276,6 +336,7 @@ def c_executable_test():
 
 def main():
     static_checks()
+    p1_recovery_checks()
     graph_checks()
     c_executable_test()
     print("ALL lifecycle rollback tests: PASS")

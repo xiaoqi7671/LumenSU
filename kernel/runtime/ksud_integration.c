@@ -691,7 +691,13 @@ static void do_stop_input_hook(struct work_struct *work)
     if (input_event_registered) {
         unregister_kprobe(&input_event_kp);
         input_event_registered = false;
-        ksud_resume_input_hook = true;
+        /*
+         * This is a runtime permanent stop request, not a lifecycle quiesce.
+         * Do not set ksud_resume_input_hook here: if a lifecycle quiesce
+         * drains this work item while rolling back, it must restore only
+         * resources that the quiesce itself removed, not resurrect a hook
+         * that the runtime intentionally stopped.
+         */
     }
     mutex_unlock(&ksud_input_lock);
 }
@@ -765,8 +771,19 @@ static int ksu_ksud_quiesce(void)
      *    unregister_kprobe() synchronizes with any in-flight handler. */
     mutex_lock(&ksud_input_lock);
     if (input_event_registered) {
+        bool stopped_runtime = READ_ONCE(input_hook_stopped);
+
         unregister_kprobe(&input_event_kp);
         input_event_registered = false;
+        /*
+         * Record only a kprobe actually removed by this quiesce pass, and
+         * only when it was not already permanently stopped at runtime.  If
+         * cancel_work_sync() cancelled a pending runtime-stop work item, the
+         * request still stands: unregister it here but never resurrect it on
+         * rollback/resume.
+         */
+        if (!stopped_runtime)
+            ksud_resume_input_hook = true;
     }
     mutex_unlock(&ksud_input_lock);
 
@@ -788,11 +805,12 @@ static int ksu_ksud_quiesce(void)
     if (ret == 0) {
         ksud_resume_read_hook = true;
     } else if (ret == -ENOENT) {
-        ksud_resume_read_hook = false;
+        /* Already absent (normally never hooked, or removed by an earlier
+         * quiesce pass).  Preserve any prior resume flag so repeated quiesce
+         * before resume stays idempotent and does not lose restoration. */
     } else {
         /* The slot still references module text; it remains active and the
          * module stays resident.  Resume must not install a duplicate hook. */
-        ksud_resume_read_hook = false;
         pr_err("ksud: unhook __NR_read failed: %d\n", ret);
         return ret;
     }
@@ -800,9 +818,8 @@ static int ksu_ksud_quiesce(void)
     if (ret == 0) {
         ksud_resume_fstat_hook = true;
     } else if (ret == -ENOENT) {
-        ksud_resume_fstat_hook = false;
+        /* Preserve the earlier pass's resume state; see __NR_read above. */
     } else {
-        ksud_resume_fstat_hook = false;
         pr_err("ksud: unhook __NR_fstat failed: %d\n", ret);
         return ret;
     }
@@ -822,8 +839,8 @@ static int ksu_ksud_resume(void)
         }
         mutex_lock(&ksud_input_lock);
         input_event_registered = true;
-        mutex_unlock(&ksud_input_lock);
         ksud_resume_input_hook = false;
+        mutex_unlock(&ksud_input_lock);
     }
     if (ksud_resume_read_hook) {
         ret = ksu_syscall_table_hook(__NR_read, ksu_sys_read, &orig_sys_read);

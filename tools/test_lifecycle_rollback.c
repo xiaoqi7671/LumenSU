@@ -241,7 +241,7 @@ static void test_last_failure_restores_dependencies_before_dependents(void)
 	ksu_lifecycle_release_all();
 }
 
-static void test_rollback_failure_is_fatal(void)
+static void test_rollback_failure_blocks_release_until_recovery(void)
 {
 	struct ksu_lifecycle_status st;
 	struct ksu_lifecycle_status st2;
@@ -255,16 +255,62 @@ static void test_rollback_failure_is_fatal(void)
 	/* Order: C quiesce, B fail, B resume, C resume (fails) */
 	assert(strcmp(event_log, "cbBC") == 0);
 	assert(ksu_lifecycle_is_quiesced() == 0);
-	/* No retry, no release, no registration after fatal rollback failure. */
+	/* A second attempt safely retries only C, fails again, stays fatal. */
 	assert(ksu_lifecycle_prepare_unload(&st2) == -ENOMEM);
 	assert(st2.state == KSU_LIFECYCLE_ROLLBACK_FAILED);
 	assert(st2.error == -ENOMEM);
 	assert(fc.qcalls == 1 && fb.qcalls == 1 && fa.qcalls == 0);
-	assert(fc.rcalls == 1 && fb.rcalls == 1 && fa.rcalls == 0);
+	assert(fc.rcalls == 2 && fb.rcalls == 1 && fa.rcalls == 0);
+	/* Release and registration remain forbidden while rollback is failed. */
 	ksu_lifecycle_release_all();
 	assert(fa.relcalls == 0 && fb.relcalls == 0 && fc.relcalls == 0);
 	assert(ksu_lifecycle_register(&sub_a) == -EBUSY);
 	assert(ksu_lifecycle_registration_failed() == true);
+}
+
+static void test_rollback_failure_recovery_is_retryable(void)
+{
+	struct ksu_lifecycle_status st;
+	setup_abc();
+	fb.qfail = -EIO;
+	fc.rfail = -ENOMEM;
+	assert(ksu_lifecycle_prepare_unload(&st) == -ENOMEM);
+	assert(st.state == KSU_LIFECYCLE_ROLLBACK_FAILED);
+	/* Clear the transient failure: explicit recovery restores C only, since
+	 * A and B were already restored by the first rollback pass. */
+	fc.rfail = 0;
+	assert(ksu_lifecycle_retry_rollback(&st) == 0);
+	assert(st.state == KSU_LIFECYCLE_QUIESCE_FAILED);
+	assert(st.failed_subsystem == 1); /* original B quiesce failure */
+	assert(st.error == -EIO);
+	assert(fc.rcalls == 2 && fb.rcalls == 1 && fa.rcalls == 0);
+	ksu_lifecycle_get_status(&st);
+	assert(st.state == KSU_LIFECYCLE_QUIESCE_FAILED);
+	/* Recovery does not release; a normal retry can now quiesce cleanly. */
+	fb.qfail = 0;
+	assert(ksu_lifecycle_prepare_unload(&st) == 0);
+	ksu_lifecycle_get_status(&st);
+	assert(st.state == KSU_LIFECYCLE_QUIESCED);
+	ksu_lifecycle_release_all();
+}
+
+static void test_prepare_unload_retries_failed_rollback(void)
+{
+	struct ksu_lifecycle_status st;
+	setup_abc();
+	fb.qfail = -EIO;
+	fc.rfail = -ENOMEM;
+	assert(ksu_lifecycle_prepare_unload(&st) == -ENOMEM);
+	assert(st.state == KSU_LIFECYCLE_ROLLBACK_FAILED);
+	fc.rfail = 0;
+	fb.qfail = 0;
+	/* prepare_unload first recovers the failed rollback, then performs a
+	 * fresh quiesce transaction; it must not release prematurely. */
+	assert(ksu_lifecycle_prepare_unload(&st) == 0);
+	ksu_lifecycle_get_status(&st);
+	assert(st.state == KSU_LIFECYCLE_QUIESCED);
+	assert(fa.qcalls == 1 && fb.qcalls == 2 && fc.qcalls == 2);
+	ksu_lifecycle_release_all();
 }
 
 static void test_failed_subsystem_self_resume_failure_is_fatal(void)
@@ -303,16 +349,24 @@ static void test_init_rollback_path_and_retry(void)
 	ksu_lifecycle_release_all();
 }
 
-static void test_init_rollback_failure_is_fatal(void)
+static void test_init_rollback_failure_recovers_on_retry(void)
 {
+	struct ksu_lifecycle_status st;
 	setup_abc();
 	fb.qfail = -EIO;
 	fc.rfail = -ENOMEM;
-	struct ksu_lifecycle_status st;
 	assert(ksu_lifecycle_rollback_init(&st) == -ENOMEM);
 	ksu_lifecycle_get_status(&st);
 	assert(st.state == KSU_LIFECYCLE_ROLLBACK_FAILED);
 	assert(ksu_lifecycle_rollback_init(&st) == -ENOMEM);
+	/* Once the transient resume failure clears, init rollback can retry and
+	 * finish quiescing all registered subsystems. */
+	fc.rfail = 0;
+	fb.qfail = 0;
+	assert(ksu_lifecycle_rollback_init(&st) == 0);
+	ksu_lifecycle_get_status(&st);
+	assert(st.state == KSU_LIFECYCLE_QUIESCED);
+	ksu_lifecycle_release_all();
 }
 
 int main(void)
@@ -322,10 +376,12 @@ int main(void)
 	test_failed_quiesce_self_resume_and_retry();
 	test_mid_failure_rolls_back_in_reverse_quiesce_order();
 	test_last_failure_restores_dependencies_before_dependents();
-	test_rollback_failure_is_fatal();
+	test_rollback_failure_blocks_release_until_recovery();
 	test_failed_subsystem_self_resume_failure_is_fatal();
+	test_rollback_failure_recovery_is_retryable();
+	test_prepare_unload_retries_failed_rollback();
 	test_init_rollback_path_and_retry();
-	test_init_rollback_failure_is_fatal();
-	printf("lifecycle C rollback tests: PASS (%d checks)\n", 9);
+	test_init_rollback_failure_recovers_on_retry();
+	printf("lifecycle C rollback tests: PASS (%d checks)\n", 12);
 	return 0;
 }

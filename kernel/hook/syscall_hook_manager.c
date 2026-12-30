@@ -323,6 +323,15 @@ static void ksu_syscall_hook_manager_cleanup_failed_init(void)
 
     WRITE_ONCE(ksu_hook_manager_accepting, false);
     smp_mb();
+#if defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS) && defined(CONFIG_TRACEPOINTS)
+    if (sys_enter_registered) {
+        unregister_trace_sys_enter(ksu_sys_enter_handler, NULL);
+        tracepoint_synchronize_unregister();
+        sys_enter_registered = false;
+        remove_tp_probes();
+        ksu_unmark_all_process();
+    }
+#endif
     ksu_unregister_syscall_hook(__NR_setresuid);
     ksu_unregister_syscall_hook(__NR_execve);
     ksu_unregister_syscall_hook(__NR_execveat);
@@ -455,8 +464,16 @@ static int ksu_syscall_hook_manager_resume(void)
     ksu_syscall_hook_resume();
 #endif
 
-    ksu_sucompat_init();
-    ksu_kernel_umount_init();
+    rc = ksu_sucompat_init();
+    if (rc) {
+        pr_emerg("hook_manager: failed to restore sucompat feature handler: %d\n", rc);
+        return rc;
+    }
+    rc = ksu_kernel_umount_init();
+    if (rc) {
+        pr_emerg("hook_manager: failed to restore kernel_umount feature handler: %d\n", rc);
+        return rc;
+    }
 
     rc = ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
     if (!rc)
@@ -574,7 +591,12 @@ int __init ksu_syscall_hook_manager_init(void)
     }
 #endif
 
-    ksu_sucompat_init();
+    ret = ksu_sucompat_init();
+    if (ret) {
+        pr_err("hook_manager: failed to register sucompat feature handler: %d; rolling back syscall hooks\n", ret);
+        ksu_syscall_hook_manager_cleanup_failed_init();
+        return ret;
+    }
     return 0;
 }
 

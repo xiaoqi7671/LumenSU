@@ -32,6 +32,11 @@ static int ksu_last_error;
 static bool ksu_long_ref_held;
 static bool ksu_initialized;
 static bool ksu_released;
+/* Diagnostics and ordering context preserved across a failed rollback so
+ * recovery can be safely retried without losing the original quiesce error. */
+static unsigned int ksu_rollback_origin_subsystem = 0xffffffffU;
+static int ksu_rollback_origin_error;
+static bool ksu_rollback_allow_missing_deps;
 
 /*
  * Sticky registration failure.  If any subsystem could not be registered, the
@@ -344,6 +349,7 @@ static int ksu_lifecycle_rollback_after_failure(const unsigned int *order,
                                                 unsigned int failed_pos,
                                                 unsigned int failed_idx,
                                                 int quiesce_ret,
+                                                bool allow_missing_deps,
                                                 struct ksu_lifecycle_status *status)
 {
     unsigned int p;
@@ -354,6 +360,9 @@ static int ksu_lifecycle_rollback_after_failure(const unsigned int *order,
     ksu_global_state = KSU_LIFECYCLE_ROLLING_BACK;
     ksu_failed_subsystem = failed_idx;
     ksu_last_error = quiesce_ret;
+    ksu_rollback_origin_subsystem = failed_idx;
+    ksu_rollback_origin_error = quiesce_ret;
+    ksu_rollback_allow_missing_deps = allow_missing_deps;
     mutex_unlock(&ksu_lifecycle_mutex);
 
     ret = ksu_lifecycle_resume_one(failed_idx, &resume_failed_idx);
@@ -413,6 +422,7 @@ rollback_failed:
  */
 static int ksu_lifecycle_quiesce_registered(const unsigned int *order,
                                             unsigned int order_count,
+                                            bool allow_missing_deps,
                                             struct ksu_lifecycle_status *status)
 {
     unsigned int i;
@@ -441,7 +451,7 @@ static int ksu_lifecycle_quiesce_registered(const unsigned int *order,
             mutex_unlock(&ksu_lifecycle_mutex);
             pr_emerg("lifecycle: subsystem %s entered quiesce in unexpected state %u\n",
                      sub->name, state);
-            return ksu_lifecycle_rollback_after_failure(order, i, idx, -EUCLEAN, status);
+            return ksu_lifecycle_rollback_after_failure(order, i, idx, -EUCLEAN, allow_missing_deps, status);
         }
         ksu_sub_state[idx] = KSU_SUBSYSTEM_QUIESCING;
         mutex_unlock(&ksu_lifecycle_mutex);
@@ -453,12 +463,108 @@ static int ksu_lifecycle_quiesce_registered(const unsigned int *order,
             ksu_sub_state[idx] = KSU_SUBSYSTEM_FAILED;
             mutex_unlock(&ksu_lifecycle_mutex);
             pr_err("lifecycle: quiesce failed at %s: %d; rolling back\n", sub->name, ret);
-            return ksu_lifecycle_rollback_after_failure(order, i, idx, ret, status);
+            return ksu_lifecycle_rollback_after_failure(order, i, idx, ret, allow_missing_deps, status);
         }
         ksu_sub_state[idx] = KSU_SUBSYSTEM_QUIESCED;
         mutex_unlock(&ksu_lifecycle_mutex);
     }
     return 0;
+}
+
+/*
+ * Retry restoration after a failed rollback.  The transaction lock must be
+ * held; the state lock is acquired here.  Subsystems already restored to
+ * RUNNING are skipped, the remaining QUIESCED/FAILED subsystems are resumed
+ * from dependencies to dependents (reverse quiesce order), and a still-failing
+ * resume keeps ROLLBACK_FAILED and blocks release.  On full recovery the
+ * original quiesce failure diagnostics are restored and the lifecycle returns
+ * to QUIESCE_FAILED (all subsystems RUNNING, safe to retry unload later).
+ */
+static int ksu_lifecycle_retry_rollback_locked(struct ksu_lifecycle_status *status)
+{
+    unsigned int order[KSU_MAX_SUBSYSTEMS];
+    unsigned int order_count = 0;
+    unsigned int i;
+    unsigned int resume_failed_idx = 0xffffffffU;
+    int ret;
+
+    mutex_lock(&ksu_lifecycle_mutex);
+    if (ksu_global_state != KSU_LIFECYCLE_ROLLBACK_FAILED) {
+        ret = -EINVAL;
+        ksu_fill_status_locked(status);
+        mutex_unlock(&ksu_lifecycle_mutex);
+        return ret;
+    }
+    ret = ksu_lifecycle_order_locked(order, &order_count,
+                                     ksu_rollback_allow_missing_deps);
+    if (ret) {
+        ksu_last_error = ret;
+        ksu_fill_status_locked(status);
+        mutex_unlock(&ksu_lifecycle_mutex);
+        return ret;
+    }
+    ksu_global_state = KSU_LIFECYCLE_ROLLING_BACK;
+    mutex_unlock(&ksu_lifecycle_mutex);
+
+    for (i = order_count; i > 0; i--) {
+        unsigned int idx = order[i - 1];
+        enum ksu_subsystem_state state;
+
+        mutex_lock(&ksu_lifecycle_mutex);
+        state = ksu_sub_state[idx];
+        mutex_unlock(&ksu_lifecycle_mutex);
+        if (state == KSU_SUBSYSTEM_RUNNING)
+            continue;
+        if (state == KSU_SUBSYSTEM_RELEASED || state == KSU_SUBSYSTEM_UNINIT) {
+            resume_failed_idx = idx;
+            ret = -EUCLEAN;
+            goto failed;
+        }
+        ret = ksu_lifecycle_resume_one(idx, &resume_failed_idx);
+        if (ret)
+            goto failed;
+    }
+
+    mutex_lock(&ksu_lifecycle_mutex);
+    ksu_global_state = KSU_LIFECYCLE_QUIESCE_FAILED;
+    ksu_failed_subsystem = ksu_rollback_origin_subsystem;
+    ksu_last_error = ksu_rollback_origin_error;
+    ksu_fill_status_locked(status);
+    mutex_unlock(&ksu_lifecycle_mutex);
+    pr_warn("lifecycle: rollback recovery completed; all subsystems RUNNING\n");
+    return 0;
+
+failed:
+    mutex_lock(&ksu_lifecycle_mutex);
+    ksu_global_state = KSU_LIFECYCLE_ROLLBACK_FAILED;
+    ksu_failed_subsystem = resume_failed_idx;
+    ksu_last_error = ret;
+    ksu_fill_status_locked(status);
+    mutex_unlock(&ksu_lifecycle_mutex);
+    pr_emerg("lifecycle: retry rollback failed at %s: %d; keeping ROLLBACK_FAILED\n",
+             (resume_failed_idx < ksu_subsystem_count) ?
+                 ksu_subsystems[resume_failed_idx]->name : "<unknown>", ret);
+    return ret;
+}
+
+int ksu_lifecycle_retry_rollback(struct ksu_lifecycle_status *status)
+{
+    int ret;
+
+    mutex_lock(&ksu_lifecycle_txn_mutex);
+    mutex_lock(&ksu_lifecycle_mutex);
+    if (!ksu_initialized) {
+        ksu_last_error = -ENODEV;
+        ksu_fill_status_locked(status);
+        mutex_unlock(&ksu_lifecycle_mutex);
+        mutex_unlock(&ksu_lifecycle_txn_mutex);
+        return -ENODEV;
+    }
+    mutex_unlock(&ksu_lifecycle_mutex);
+
+    ret = ksu_lifecycle_retry_rollback_locked(status);
+    mutex_unlock(&ksu_lifecycle_txn_mutex);
+    return ret;
 }
 
 int ksu_lifecycle_prepare_unload(struct ksu_lifecycle_status *status)
@@ -479,19 +585,19 @@ int ksu_lifecycle_prepare_unload(struct ksu_lifecycle_status *status)
     }
 
     /*
-     * A failed rollback leaves subsystems in a permanently unsafe state.
-     * Never allow a retry to overwrite ROLLBACK_FAILED with a softer error,
-     * and never report success/quiesced.
+     * A failed rollback leaves an unsafe state but recovery is retryable.
+     * First retry restoring every non-RUNNING subsystem; on failure the state
+     * stays ROLLBACK_FAILED and release remains impossible.  Only after full
+     * recovery may the normal unload transaction proceed.
      */
     if (ksu_global_state == KSU_LIFECYCLE_ROLLBACK_FAILED) {
-        ret = ksu_last_error ? ksu_last_error : -EUCLEAN;
-        ksu_fill_status_locked(status);
-        pr_emerg("lifecycle: refusing unload: previous rollback failed at %s (%d)\n",
-                 (ksu_failed_subsystem < ksu_subsystem_count) ?
-                     ksu_subsystems[ksu_failed_subsystem]->name : "<unknown>", ret);
         mutex_unlock(&ksu_lifecycle_mutex);
-        mutex_unlock(&ksu_lifecycle_txn_mutex);
-        return ret;
+        ret = ksu_lifecycle_retry_rollback_locked(status);
+        if (ret) {
+            mutex_unlock(&ksu_lifecycle_txn_mutex);
+            return ret;
+        }
+        mutex_lock(&ksu_lifecycle_mutex);
     }
 
     /*
@@ -562,7 +668,7 @@ int ksu_lifecycle_prepare_unload(struct ksu_lifecycle_status *status)
      * callback sequence; the state lock is dropped around callbacks. */
     mutex_unlock(&ksu_lifecycle_mutex);
 
-    ret = ksu_lifecycle_quiesce_registered(order, order_count, status);
+    ret = ksu_lifecycle_quiesce_registered(order, order_count, false, status);
     if (ret) {
         mutex_unlock(&ksu_lifecycle_txn_mutex);
         return ret;
@@ -617,11 +723,13 @@ int ksu_lifecycle_rollback_init(struct ksu_lifecycle_status *status)
         return -ENODEV;
     }
     if (ksu_global_state == KSU_LIFECYCLE_ROLLBACK_FAILED) {
-        ret = ksu_last_error ? ksu_last_error : -EUCLEAN;
-        ksu_fill_status_locked(status);
         mutex_unlock(&ksu_lifecycle_mutex);
-        mutex_unlock(&ksu_lifecycle_txn_mutex);
-        return ret;
+        ret = ksu_lifecycle_retry_rollback_locked(status);
+        if (ret) {
+            mutex_unlock(&ksu_lifecycle_txn_mutex);
+            return ret;
+        }
+        mutex_lock(&ksu_lifecycle_mutex);
     }
 
     ret = ksu_lifecycle_order_locked(order, &order_count, true);
@@ -636,7 +744,7 @@ int ksu_lifecycle_rollback_init(struct ksu_lifecycle_status *status)
 
     mutex_unlock(&ksu_lifecycle_mutex);
 
-    ret = ksu_lifecycle_quiesce_registered(order, order_count, status);
+    ret = ksu_lifecycle_quiesce_registered(order, order_count, true, status);
     if (ret) {
         mutex_unlock(&ksu_lifecycle_txn_mutex);
         return ret;

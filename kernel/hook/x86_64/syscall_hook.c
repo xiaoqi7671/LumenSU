@@ -213,6 +213,12 @@ int ksu_register_syscall_hook(int nr, ksu_syscall_hook_fn fn)
     if (nr < 0 || nr >= __NR_syscalls)
         return -EINVAL;
     if (READ_ONCE(syscall_hooks[nr])) {
+        /* Retrying restore after a partial rollback must be idempotent for
+         * the exact same callback, but must still reject a different one. */
+        if (READ_ONCE(syscall_hooks[nr]) == fn) {
+            pr_info("syscall hook for nr=%d already registered with same callback\n", nr);
+            return 0;
+        }
         pr_warn("syscall hook for nr=%d already registered, skip\n", nr);
         return -EEXIST;
     }

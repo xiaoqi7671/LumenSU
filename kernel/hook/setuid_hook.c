@@ -55,7 +55,8 @@ int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
 
 void __init ksu_setuid_hook_init(void)
 {
-    ksu_kernel_umount_init();
+    if (ksu_kernel_umount_init())
+        pr_err("setuid_hook: failed to register kernel_umount handler\n");
     ksu_mount_hide_init();
 }
 
