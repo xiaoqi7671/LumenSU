@@ -643,6 +643,11 @@ out_close:
     return ret;
 }
 
+static int ksu_f2fs_dual_slot_save(struct file *dir_file,
+                                   const struct app_profile *profiles,
+                                   size_t count, u64 generation,
+                                   struct ksu_allowlist_save_result *result);
+
 static int ksu_f2fs_try_migrate_legacy(struct file *dir_file,
                                        struct ksu_allowlist_load_result *result)
 {
