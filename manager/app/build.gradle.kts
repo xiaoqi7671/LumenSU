@@ -319,7 +319,8 @@ android {
         }
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "riscv64")
+            // Temporary release scope: x86_64, riscv64 and ARM32 are not built.
+            abiFilters += listOf("arm64-v8a")
         }
     }
 

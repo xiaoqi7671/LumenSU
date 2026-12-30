@@ -1,5 +1,5 @@
 name: Package LumenSU Manager
-description: Build ksud, perform identity randomization, build and sign the four ABI APKs, and verify bundle integrity.
+description: Build ARM64 ksud, perform identity randomization, build and sign the ARM64 APK, and verify bundle integrity.
 
 inputs:
   build_kind:
@@ -84,17 +84,10 @@ runs:
           "cmake;3.31.6" \
           "cmake;4.1.2"
 
-    - name: Set up Rust (stable targets)
+    - name: Set up Rust (ARM64 target)
       uses: dtolnay/rust-toolchain@stable
       with:
-        targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
-
-    - name: Install riscv64 nightly Rust toolchain
-      shell: bash
-      run: |
-        set -eux
-        rustup toolchain install nightly-2026-09-23 --profile minimal --component rust-src
-        rustup +nightly-2026-09-23 --version
+        targets: aarch64-linux-android
 
     - name: Install native build dependencies
       shell: bash
@@ -178,7 +171,7 @@ runs:
         chmod +x package-env.sh
         rm -f manager/app/src/main/jniLibs/*/libduuoedsxfh.so
 
-    - name: Build ksud for all four ABIs
+    - name: Build ksud for ARM64 only
       shell: bash
       env:
         ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
@@ -191,35 +184,18 @@ runs:
         source package-env.sh
         touch userspace/ksud/build.rs
         test -n "${KSUD_LIB:-}"
-        targets=(
-          "aarch64-linux-android 26 arm64-v8a"
-          "armv7-linux-androideabi 26 armeabi-v7a"
-          "x86_64-linux-android 26 x86_64"
-          "riscv64-linux-android 37 riscv64"
-        )
-        for spec in "${targets[@]}"; do
-          read -r triple api abi <<<"$spec"
-          echo "=== building ksud for ${triple} (API ${api} -> ${abi}) ==="
-          source .github/scripts/setup-rust-build.sh "$triple" "$api"
-          if [ "$triple" = riscv64-linux-android ]; then
-            export BINDGEN_EXTRA_CLANG_ARGS_riscv64_linux_android="${BINDGEN_EXTRA_CLANG_ARGS_riscv64_linux_android} --target=riscv64-linux-android${api}"
-          fi
-          case "$triple" in
-            riscv64-*)
-              cargo +nightly-2026-09-23 build --config .github/riscv64-cargo.toml \
-                -Z build-std=std,panic_abort --target "$triple" --release \
-                --manifest-path ./userspace/ksud/Cargo.toml
-              ;;
-            *)
-              cargo build --target "$triple" --release \
-                --manifest-path ./userspace/ksud/Cargo.toml
-              ;;
-          esac
-          ksud="target/${triple}/release/ksud"
-          test -x "$ksud"
-          grep -aFq "$VERSION_CODE" "$ksud"
-          install -Dm755 "$ksud" "manager/app/src/main/jniLibs/${abi}/${KSUD_LIB}"
-        done
+        # Temporarily ARM64-only: x86_64, riscv64 and ARM32 builds are disabled.
+        triple="aarch64-linux-android"
+        api="26"
+        abi="arm64-v8a"
+        echo "=== building ksud for ${triple} (API ${api} -> ${abi}) ==="
+        source .github/scripts/setup-rust-build.sh "$triple" "$api"
+        cargo build --target "$triple" --release \
+          --manifest-path ./userspace/ksud/Cargo.toml
+        ksud="target/${triple}/release/ksud"
+        test -x "$ksud"
+        grep -aFq "$VERSION_CODE" "$ksud"
+        install -Dm755 "$ksud" "manager/app/src/main/jniLibs/${abi}/${KSUD_LIB}"
         find manager/app/src/main/jniLibs -maxdepth 2 -type f -printf '%P %s\n' | sort
 
     - name: Prepare signing config
@@ -280,7 +256,7 @@ runs:
           -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
           --console=plain 2>&1 | tee ../manager-gradle.log
 
-    - name: Split and sign all four ABI APKs (v2-only)
+    - name: Split and sign ARM64 APK (v2-only)
       shell: bash
       env:
         BUILD_KIND: ${{ inputs.build_kind }}
@@ -307,17 +283,14 @@ runs:
         mkdir -p dist
         python3 split_apk_by_arch.py \
           -i "$apk" \
-          -a arm64-v8a -a armeabi-v7a -a x86_64 -a riscv64 \
+          -a arm64-v8a \
           -o dist \
           -K "$signing_key" -A "$key_alias" \
           -P "$store_pass" -S "$key_pass"
         declare -A ksud_names=(
           [arm64-v8a]=ksud-aarch64-linux-android
-          [armeabi-v7a]=ksud-armv7-linux-androideabi
-          [x86_64]=ksud-x86_64-linux-android
-          [riscv64]=ksud-riscv64-linux-android
         )
-        for abi in arm64-v8a armeabi-v7a x86_64 riscv64; do
+        for abi in arm64-v8a; do
           apk="$(find dist -maxdepth 1 -name "*-${abi}-release.apk" | head -n 1)"
           test -n "$apk"
           out="dist/${ksud_names[$abi]}"
@@ -350,15 +323,9 @@ runs:
         fi
         declare -A ksud_names=(
           [arm64-v8a]=ksud-aarch64-linux-android
-          [armeabi-v7a]=ksud-armv7-linux-androideabi
-          [x86_64]=ksud-x86_64-linux-android
-          [riscv64]=ksud-riscv64-linux-android
         )
         declare -A expected_so_count=(
           [arm64-v8a]=4
-          [armeabi-v7a]=3
-          [x86_64]=3
-          [riscv64]=3
         )
         test -n "${KSUD_LIB:-}"
         test -n "${CORE_LIB:-}"
@@ -367,7 +334,7 @@ runs:
           echo "| File | SHA-256 |"
           echo "|---|---|"
         } >> "$GITHUB_STEP_SUMMARY"
-        for abi in arm64-v8a armeabi-v7a x86_64 riscv64; do
+        for abi in arm64-v8a; do
           apk="$(find dist -maxdepth 1 -name "*-${abi}-${apk_type}.apk" | head -n 1)"
           test -n "$apk"
           echo "=== verifying ${apk} ==="
